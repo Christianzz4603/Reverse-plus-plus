@@ -159,10 +159,8 @@ pub fn ifc_decompile(args: &mut IStream, status: &mut IfaceStatus) -> IfaceResul
     let mut requested_name = String::new();
     args.ws();
     args.read_word_into(&mut requested_name);
-    if requested_name.is_empty() {
-        return Err(IfaceError::Parse("Usage: decompile <function>".to_string()));
-    }
 
+    // With no argument, decompile the function selected earlier (`load function`), as Ghidra does.
     if !requested_name.is_empty() {
         let dcp = decomp_data(status);
         let glb = conf_mut(dcp, "No image loaded")?;

@@ -16,7 +16,7 @@ existing builds, release assets and the `update` command keep working.
 
 ## Goals
 
-- One engine, every platform: Linux, Windows, macOS and Android today (CLI); a native desktop/mobile app next.
+- One engine for Linux, Windows and Android (CLI today; a native egui app is in progress). Apple platforms (macOS, iOS) are not targets. Mach-O *files* can still be analysed on any platform.
 - Pure Rust: no C, C++ or Java at build or run time. Processor specs are embedded in the binary.
 - Recover as much as possible from a binary: functions, symbols, strings, cross-references, control flow, pseudocode.
 - Fast and memory-bounded on very large libraries (this is the current focus, see below).
@@ -89,7 +89,7 @@ reducing repeated P-code lifting, then parallelism. See the open pull requests f
 2. Complete coverage accounting (every byte classified) and fall back to disassembly with a reason when pseudocode fails.
 3. IDA-style graph export (CFG and call graph as DOT/SVG/JSON).
 4. Project database, CLI commands for patching and scanning, struct/enum editors, more signatures.
-5. Native cross-platform app (desktop first, then mobile) on top of the engine API.
+5. Native app (egui) for Linux, Windows and Android on top of the engine API; no Apple builds.
 6. Rename the crate and binaries to Reverse++ (separate, breaking change).
 
 ## Contributing

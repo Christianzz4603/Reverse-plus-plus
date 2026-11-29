@@ -53,7 +53,19 @@ jobs:
         run: |
           export ANDROID_HOME="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
           chmod +x app/android/build-apk.sh
-          bash -x app/android/build-apk.sh app/jniLibs app/dist/reverse-pp-debug.apk 2>&1
+          bash app/android/build-apk.sh app/jniLibs app/dist/reverse-pp-debug.apk
+      - name: Verify the APK will start
+        run: |
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          APK=app/dist/reverse-pp-debug.apk
+          "$SDK/build-tools/34.0.0/aapt2" dump badging "$APK" | grep -E "^(package|sdkVersion|targetSdkVersion|native-code|launchable-activity|uses-permission)" 
+          "$SDK/build-tools/34.0.0/aapt2" dump badging "$APK" | grep -q "native-code: 'arm64-v8a'"
+          "$SDK/build-tools/34.0.0/aapt2" dump badging "$APK" | grep -q "launchable-activity: name='android.app.NativeActivity'"
+          NM="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
+          "$NM" -D --defined-only app/jniLibs/arm64-v8a/libreverse_pp_app.so > syms.txt
+          grep -E "ANativeActivity_onCreate" syms.txt
+          grep -E "android_main" syms.txt
+          unzip -l "$APK" | grep -E "lib/arm64-v8a/libreverse_pp_app.so"
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:

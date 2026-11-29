@@ -29,6 +29,8 @@ eframe = { version = "0.31", default-features = false, features = ["default_font
 ghidra-decompiler = { path = "..", default-features = false, features = ["mobile"] }
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "android-native-activity"] }
 winit = { version = "0.30", default-features = false, features = ["android-native-activity"] }
+android_logger = "0.14"
+log = "0.4"
 
 [profile.release]
 opt-level = 3

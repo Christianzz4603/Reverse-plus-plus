@@ -703,11 +703,27 @@ impl App {
     fn new(ctx: egui::Context) -> App {
         let (request_tx, request_rx) = mpsc::channel();
         let (response_tx, response_rx) = mpsc::channel();
-        std::thread::Builder::new()
-            .name("reverse-pp-engine".to_string())
-            .stack_size(ENGINE_STACK_BYTES)
-            .spawn(move || engine_thread(request_rx, response_tx, ctx))
-            .expect("cannot start the engine thread");
+        // A huge stack can be refused on a small device, and failing here would kill the app on
+        // launch, so fall back to smaller stacks instead of panicking.
+        let mut engine = Some((request_rx, response_tx, ctx));
+        for stack in [ENGINE_STACK_BYTES, 64 << 20, 16 << 20, 4 << 20] {
+            let Some((rx, tx, ctx)) = engine.take() else { break };
+            let shared = std::sync::Arc::new(std::sync::Mutex::new(Some((rx, tx, ctx))));
+            let inner = shared.clone();
+            let spawned = std::thread::Builder::new()
+                .name("reverse-pp-engine".to_string())
+                .stack_size(stack)
+                .spawn(move || {
+                    let taken = inner.lock().ok().and_then(|mut slot| slot.take());
+                    if let Some((rx, tx, ctx)) = taken {
+                        engine_thread(rx, tx, ctx);
+                    }
+                });
+            if spawned.is_ok() {
+                break;
+            }
+            engine = shared.lock().ok().and_then(|mut slot| slot.take());
+        }
         App {
             requests: request_tx,
             responses: response_rx,
@@ -1170,15 +1186,27 @@ pub fn run_desktop() -> eframe::Result {
 fn android_main(app: winit::platform::android::activity::AndroidApp) {
     use winit::platform::android::EventLoopBuilderExtAndroid;
 
+    android_logger::init_once(
+        android_logger::Config::default()
+            .with_max_level(log::LevelFilter::Info)
+            .with_tag("ReversePP"),
+    );
+    std::panic::set_hook(Box::new(|info| {
+        log::error!("panic: {info}\n{}", std::backtrace::Backtrace::force_capture());
+    }));
+    log::info!("Reverse++ starting");
+
     let options = eframe::NativeOptions {
         event_loop_builder: Some(Box::new(move |builder| {
             builder.with_android_app(app);
         })),
         ..Default::default()
     };
-    let _ = eframe::run_native(
+    if let Err(error) = eframe::run_native(
         "Reverse++",
         options,
         Box::new(|creation| Ok(Box::new(App::new(creation.egui_ctx.clone())))),
-    );
+    ) {
+        log::error!("eframe stopped: {error}");
+    }
 }

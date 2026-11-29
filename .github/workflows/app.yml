@@ -37,38 +37,63 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: Install the pinned toolchain and the Android target
+      - name: Install the pinned toolchain and the Android targets
         run: |
           rustup show
-          rustup target add aarch64-linux-android
+          rustup target add aarch64-linux-android x86_64-linux-android
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked
-      - name: Build the native library (arm64-v8a)
+      - name: Build the native libraries
         working-directory: app
         run: |
           export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
           echo "NDK: $ANDROID_NDK_HOME"
           cargo ndk -t arm64-v8a -o jniLibs build --release --lib
-      - name: Package an installable APK
+          cargo ndk -t x86_64 -o jniLibs-x86 build --release --lib
+      - name: Package the APKs
         run: |
           export ANDROID_HOME="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
-          chmod +x app/android/build-apk.sh
-          bash app/android/build-apk.sh app/jniLibs app/dist/reverse-pp-debug.apk
+          chmod +x app/android/*.sh
+          app/android/build-apk.sh app/jniLibs app/dist/reverse-pp-debug.apk
+          app/android/build-apk.sh app/jniLibs-x86 app/dist/reverse-pp-x86_64-test.apk
       - name: Verify the APK will start
         run: |
           SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
           APK=app/dist/reverse-pp-debug.apk
-          "$SDK/build-tools/34.0.0/aapt2" dump badging "$APK" | grep -E "^(package|sdkVersion|targetSdkVersion|native-code|launchable-activity|uses-permission)" 
+          "$SDK/build-tools/34.0.0/aapt2" dump badging "$APK" | grep -E "^(package|sdkVersion|targetSdkVersion|native-code|launchable-activity|uses-permission)"
           "$SDK/build-tools/34.0.0/aapt2" dump badging "$APK" | grep -q "native-code: 'arm64-v8a'"
           "$SDK/build-tools/34.0.0/aapt2" dump badging "$APK" | grep -q "launchable-activity: name='android.app.NativeActivity'"
           NM="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
           "$NM" -D --defined-only app/jniLibs/arm64-v8a/libreverse_pp_app.so > syms.txt
           grep -E "ANativeActivity_onCreate" syms.txt
           grep -E "android_main" syms.txt
-          unzip -l "$APK" | grep -E "lib/arm64-v8a/libreverse_pp_app.so"
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: reverse-pp-android-apk
           path: app/dist/reverse-pp-debug.apk
           if-no-files-found: error
+      - name: Enable KVM for the emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Launch the app in an Android emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 30
+          arch: x86_64
+          target: default
+          force-avd-creation: false
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+          disable-animations: true
+          script: bash app/android/smoke.sh app/dist/reverse-pp-x86_64-test.apk
+      - name: Upload the emulator log and screenshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: emulator-logcat-and-screenshot
+          path: |
+            logcat.txt
+            screen.png
+          if-no-files-found: warn

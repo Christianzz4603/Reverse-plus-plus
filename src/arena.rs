@@ -31,6 +31,9 @@ pub struct Arena<Id, T> {
     /// cleared arena holds no memory) but the ids are never reused, so a stale id still panics.
     base: usize,
     live: usize,
+    /// Slots emptied by `remove`, reused by later allocations when `reuse` is set.
+    free: Vec<usize>,
+    reuse: bool,
     marker: PhantomData<Id>,
 }
 
@@ -46,6 +49,8 @@ impl<Id: ArenaId, T: Clone> Clone for Arena<Id, T> {
             slots: self.slots.clone(),
             base: self.base,
             live: self.live,
+            free: self.free.clone(),
+            reuse: self.reuse,
             marker: PhantomData,
         }
     }
@@ -63,7 +68,20 @@ impl<Id: ArenaId, T> Arena<Id, T> {
             slots: Vec::new(),
             base: 0,
             live: 0,
+            free: Vec::new(),
+            reuse: false,
             marker: PhantomData,
+        }
+    }
+
+    /// An arena that hands removed slots out again. Ids of removed elements may then be issued a
+    /// second time, so use it only where nothing keeps an id after removing the element (symbol
+    /// tables churned once per analysed function). Without this, a function that is analysed and
+    /// cleared thousands of times grows the slot vector without bound.
+    pub fn new_reusing() -> Arena<Id, T> {
+        Arena {
+            reuse: true,
+            ..Arena::new()
         }
     }
 
@@ -72,22 +90,25 @@ impl<Id: ArenaId, T> Arena<Id, T> {
     }
 
     pub fn alloc(&mut self, value: T) -> Id {
-        let id = Id::from_index(self.base + self.slots.len());
-        self.slots.push(Some(value));
-        self.live += 1;
-        id
+        self.alloc_with(|_| value)
     }
 
     pub fn alloc_with(&mut self, build: impl FnOnce(Id) -> T) -> Id {
-        let id = Id::from_index(self.base + self.slots.len());
+        let id = self.next_id();
         let value = build(id);
-        self.slots.push(Some(value));
+        match self.free.pop() {
+            Some(slot) if self.reuse => self.slots[slot] = Some(value),
+            _ => self.slots.push(Some(value)),
+        }
         self.live += 1;
         id
     }
 
     pub fn next_id(&self) -> Id {
-        Id::from_index(self.base + self.slots.len())
+        match self.free.last() {
+            Some(&slot) if self.reuse => Id::from_index(self.base + slot),
+            _ => Id::from_index(self.base + self.slots.len()),
+        }
     }
 
     pub fn contains(&self, id: Id) -> bool {
@@ -147,12 +168,17 @@ impl<Id: ArenaId, T> Arena<Id, T> {
     }
 
     pub fn remove(&mut self, id: Id) -> T {
-        let value = self
-            .slot_index(id)
+        let index = self.slot_index(id);
+        let value = index
             .and_then(|index| self.slots.get_mut(index))
             .and_then(|slot| slot.take())
             .unwrap_or_else(|| panic!("stale or invalid arena id {:?}", id));
         self.live -= 1;
+        if self.reuse
+            && let Some(index) = index
+        {
+            self.free.push(index);
+        }
         value
     }
 
@@ -160,6 +186,7 @@ impl<Id: ArenaId, T> Arena<Id, T> {
     pub fn clear(&mut self) {
         self.base += self.slots.len();
         self.slots = Vec::new();
+        self.free = Vec::new();
         self.live = 0;
     }
 

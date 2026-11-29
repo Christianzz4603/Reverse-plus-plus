@@ -1310,8 +1310,8 @@ impl Database {
     pub fn new(id_by_name: bool) -> Database {
         Database {
             scopes: Arena::new(),
-            symbols: Arena::new(),
-            entries: Arena::new(),
+            symbols: Arena::new_reusing(),
+            entries: Arena::new_reusing(),
             globalscope: None,
             resolvemap: RangeMap::new(),
             idmap: BTreeMap::new(),

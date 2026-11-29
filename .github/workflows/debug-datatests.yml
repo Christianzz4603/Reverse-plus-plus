@@ -1,0 +1,18 @@
+name: Debug datatests
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/debug-datatests.yml"
+jobs:
+  debug:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show
+      - name: Run datatests with console output
+        run: |
+          DATATESTS_CONSOLE=1 cargo test --release --test datatests -- --nocapture > dt.log 2>&1 || true
+          grep -n "datatest console output" dt.log | head -3
+          awk '/datatest console output/{c++} c==1{print; n++} n>60{exit}' dt.log
+          echo ---- tail
+          tail -5 dt.log

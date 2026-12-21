@@ -15,3 +15,9 @@ jobs:
         run: rustup show
       - name: cargo check (app + engine)
         run: cargo check --manifest-path app/Cargo.toml --message-format short
+      - name: cargo check (reversepp CLI, default features)
+        run: cargo check --bin reversepp --message-format short
+      - name: cargo check (reversepp CLI, termux features)
+        run: cargo check --bin reversepp --no-default-features --features termux --message-format short
+      - name: cargo check (engine tests compile)
+        run: cargo check --lib --tests --message-format short

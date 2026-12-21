@@ -786,7 +786,7 @@ pub fn ifc_analyze_all(args: &mut IStream, status: &mut IfaceStatus) -> IfaceRes
         .map_err(|err| IfaceError::Execution(err.to_string()))?;
     stage_log("intelligence analysis");
     let intelligence = BinaryIntelligence::new(&mut program)
-        .analyze_all()
+        .analyze_all_lean()
         .map_err(|err| IfaceError::Execution(format!("Intelligence analysis failed: {}", err.explain())))?;
 
     let xrefs_path = directory.join(format!("{binary_name}.xrefs.csv"));
@@ -847,7 +847,7 @@ pub fn ifc_analyze_all(args: &mut IStream, status: &mut IfaceStatus) -> IfaceRes
                     graph.function,
                     block.start,
                     block.end,
-                    block.instructions.len()
+                    block.instruction_count
                 )
                 .map_err(|err| IfaceError::Execution(err.to_string()))?;
             } else {
@@ -858,7 +858,7 @@ pub fn ifc_analyze_all(args: &mut IStream, status: &mut IfaceStatus) -> IfaceRes
                         graph.function,
                         block.start,
                         block.end,
-                        block.instructions.len(),
+                        block.instruction_count,
                         edge.from,
                         edge.to.map(|value| format!("{value:#x}")).unwrap_or_default(),
                         edge.kind,

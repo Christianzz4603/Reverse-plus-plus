@@ -10,8 +10,10 @@ use crate::oplist::LinkedNode;
 use crate::space::SpaceRef;
 
 const MAX_DISCOVERED_FUNCTIONS: usize = 2_000_000;
-const MAX_ARM64_PROLOGUE_CANDIDATES: usize = 50_000;
-const MAX_ARM64_SCAN_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_ARM64_PROLOGUE_CANDIDATES: usize = 2_000_000;
+// Large game libraries (libil2cpp.so, libUE4.so) run to hundreds of MB; the scan is chunked, so
+// this only needs to stop a pathological input.
+const MAX_ARM64_SCAN_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// With at least this many function starts from container metadata (`.eh_frame`, `.pdata`, ...)
 /// the list is treated as complete and stray constants are not promoted to functions. Without
 /// such metadata, constants that land in code remain candidate function starts.

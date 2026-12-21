@@ -118,7 +118,7 @@ jobs:
           /usr/bin/time -v -o "$RUNNER_TEMP/time.txt" \
             $BIN "$LIB/libscale.stripped.so" --time --json -c "info; functions --limit 0" > "$RUNNER_TEMP/functions.json" 2> "$RUNNER_TEMP/stderr.txt" || true
           cat "$RUNNER_TEMP/stderr.txt" | head -20
-          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
           import json, os, re, subprocess
           tmp = os.environ["RUNNER_TEMP"]
           text = open(f"{tmp}/functions.json").read().strip().splitlines()

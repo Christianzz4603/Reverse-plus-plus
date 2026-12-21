@@ -163,6 +163,11 @@ impl<'a> BinaryIntelligence<'a> {
         let report = self.program.disassemble_range_recovering(a, size)?;
         Ok(cfg(a, report.instructions))
     }
+    /// The control-flow graph of instructions that were already disassembled, so a caller that
+    /// also needs a listing does not disassemble the same function twice.
+    pub fn cfg_from_instructions(address: u64, instructions: Vec<Instruction>) -> ControlFlowGraph {
+        cfg(address, instructions)
+    }
     pub fn references_to(&mut self, a: u64) -> Result<Vec<CrossReference>> {
         Ok(self
             .analyze_all()?

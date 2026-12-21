@@ -94,6 +94,9 @@ jobs:
           printf 'info\nquit\n' | $BIN "$BIN" -q
           printf 'info\nfunctions --limit 2\n' > /tmp/script.rpp
           $BIN "$BIN" -s /tmp/script.rpp
+          # A bare path typed into the shell opens it, and a relative name is found from another folder.
+          printf '%s\ninfo\n' "$PWD/$BIN" | $BIN -q
+          (cd target/release && ./reversepp reversepp -c "info")
           # An unknown command must fail with a non-zero exit code in batch mode.
           if $BIN "$BIN" -c "nonsense" 2>/dev/null; then echo "bad command should fail" >&2; exit 1; fi
 

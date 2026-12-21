@@ -27,7 +27,7 @@ const HELP: &str = "\
 Reverse++ headless shell
 
 FILES
-  open <file> [--deep]        open a binary (ELF .so, PE, Mach-O, DEX, class, pyc, ...)
+  open <file> [--deep]        open a binary (or just type its path) (ELF .so, PE, Mach-O, DEX, class, pyc, ...)
   apk-libs <apk>              list the native libraries inside an APK
   apk-extract <apk> <lib> [dir]   extract one library (name or part of it) and open it
   info                        file, architecture, function count, timings
@@ -145,6 +145,42 @@ fn parse_args(tokens: &[&str]) -> Args {
         index += 1;
     }
     args
+}
+
+/// Finds a file from what the user typed: `~/x`, a path relative to the current folder, or (in
+/// Termux) a name that lives in shared storage such as /sdcard or /sdcard/Download.
+fn resolve_path(text: &str) -> Res<PathBuf> {
+    let text = text.trim().trim_matches('"').trim_matches('\'');
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let expanded = match (text.strip_prefix("~/"), &home) {
+        (Some(rest), Some(home)) => home.join(rest),
+        _ => PathBuf::from(text),
+    };
+    if expanded.exists() {
+        return Ok(expanded);
+    }
+    if expanded.is_relative() {
+        let mut roots: Vec<PathBuf> = Vec::new();
+        if let Some(home) = &home {
+            roots.push(home.join("storage/shared"));
+            roots.push(home.join("storage/downloads"));
+        }
+        for fixed in ["/sdcard", "/sdcard/Download", "/storage/emulated/0", "/storage/emulated/0/Download"] {
+            roots.push(PathBuf::from(fixed));
+        }
+        for root in roots {
+            let candidate = root.join(&expanded);
+            if candidate.exists() {
+                return Ok(candidate);
+            }
+        }
+    }
+    let in_termux = std::env::var("PREFIX").is_ok_and(|prefix| prefix.contains("termux"));
+    let mut message = format!("'{text}' not found");
+    if in_termux && std::fs::read_dir("/sdcard").is_err() {
+        message.push_str(". Termux cannot read shared storage yet: run `termux-setup-storage` once and allow the permission");
+    }
+    Err(message)
 }
 
 fn list_apk_libs(path: &Path) -> Res<Vec<(String, u64)>> {
@@ -681,7 +717,10 @@ impl Session {
             "quit" | "exit" | "q" => return Ok(false),
             "help" | "?" | "h" => print!("{HELP}"),
             "open" | "load" => {
-                let path = PathBuf::from(Self::need_one(&args.words, "open <file> [--deep]")?);
+                if args.words.is_empty() {
+                    return Err("usage: open <file> [--deep]".to_string());
+                }
+                let path = resolve_path(&args.words.join(" "))?;
                 let deep = args.flags.iter().any(|f| f == "--deep");
                 if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("apk")) {
                     if let Ok(libs) = list_apk_libs(&path) {
@@ -697,7 +736,7 @@ impl Session {
             }
             "close" => self.close(),
             "apk-libs" => {
-                let path = PathBuf::from(Self::need_one(&args.words, "apk-libs <apk>")?);
+                let path = resolve_path(Self::need_one(&args.words, "apk-libs <apk>")?)?;
                 let libs = list_apk_libs(&path)?;
                 if self.json {
                     let list: Vec<_> = libs.iter().map(|(n, s)| json!({"name": n, "size": s})).collect();
@@ -710,7 +749,7 @@ impl Session {
                 }
             }
             "apk-extract" => {
-                let apk = PathBuf::from(Self::need_one(&args.words, "apk-extract <apk> <lib> [dir]")?);
+                let apk = resolve_path(Self::need_one(&args.words, "apk-extract <apk> <lib> [dir]")?)?;
                 let wanted = args.words.get(1).ok_or("usage: apk-extract <apk> <lib> [dir]")?.to_ascii_lowercase();
                 let libs = list_apk_libs(&apk)?;
                 let matches: Vec<&(String, u64)> = libs.iter().filter(|(name, _)| name.to_ascii_lowercase().contains(&wanted)).collect();
@@ -739,7 +778,15 @@ impl Session {
             "ret1" | "ret0" | "ret" | "nop" | "invert" | "bytes" | "undo" | "revert" | "patches" | "save" => {
                 self.cmd_patch(command, &args)?
             }
-            other => return Err(format!("unknown command '{other}' (type help)")),
+            other => {
+                // Typing just a path opens it.
+                if let Ok(path) = resolve_path(line) {
+                    if path.is_file() {
+                        return self.run(&format!("open {}", path.display()));
+                    }
+                }
+                return Err(format!("unknown command '{other}' (type help)"));
+            }
         }
         Ok(true)
     }

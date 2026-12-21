@@ -733,8 +733,9 @@ pub fn ifc_analyze_all(args: &mut IStream, status: &mut IfaceStatus) -> IfaceRes
         }
     }
     stage_log("discover functions");
+    // Fast discovery when the container lists function starts, deep discovery otherwise.
     program
-        .discover_functions()
+        .discover_functions_auto()
         .map_err(|err| IfaceError::Execution(format!("Function discovery failed: {}", err.explain())))?;
     stage_log("list functions");
     let functions = program

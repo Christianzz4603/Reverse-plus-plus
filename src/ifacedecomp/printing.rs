@@ -159,10 +159,8 @@ pub fn ifc_decompile(args: &mut IStream, status: &mut IfaceStatus) -> IfaceResul
     let mut requested_name = String::new();
     args.ws();
     args.read_word_into(&mut requested_name);
-    if requested_name.is_empty() {
-        return Err(IfaceError::Parse("Usage: decompile <function>".to_string()));
-    }
 
+    // With no argument, decompile the function selected earlier (`load function`), as Ghidra does.
     if !requested_name.is_empty() {
         let dcp = decomp_data(status);
         let glb = conf_mut(dcp, "No image loaded")?;
@@ -726,6 +724,14 @@ pub fn ifc_analyze_all(args: &mut IStream, status: &mut IfaceStatus) -> IfaceRes
         &optr,
         "Discovering functions from entry point, symbols, and reachable code...\n",
     );
+    if std::env::var_os("REVERSEPP_MEM_PROBE").is_some() {
+        for (label, bytes) in program.probe_function_footprint() {
+            eprintln!("[probe] {label}: {bytes}");
+        }
+        if std::env::var("REVERSEPP_MEM_PROBE").is_ok_and(|mode| mode == "only") {
+            return Ok(());
+        }
+    }
     stage_log("discover functions");
     program
         .discover_functions()

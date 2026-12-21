@@ -934,11 +934,13 @@ mod tests {
                     start: 0x1000,
                     end: 0x1004,
                     instructions: vec![instruction(0x1000)],
+                    instruction_count: 1,
                 },
                 BasicBlock {
                     start: 0x1004,
                     end: 0x1008,
                     instructions: vec![instruction(0x1004)],
+                    instruction_count: 1,
                 },
             ],
             edges: vec![

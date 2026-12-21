@@ -77,7 +77,9 @@ impl Program {
         })
     }
 
-    pub fn discover_functions(&mut self) -> Result<()> {
+    /// Every function start we can name without lifting any code: the entry point, known
+    /// symbols, AArch64 prologue patterns and container metadata (`.eh_frame`, `.pdata`, ...).
+    fn discovery_seeds(&mut self) -> Result<Vec<u64>> {
         let mut seeds = Vec::new();
         if let Some(entry) = self.entry.take() {
             seeds.push(entry);
@@ -99,7 +101,60 @@ impl Program {
         seeds.sort_unstable();
         seeds.dedup();
         seeds.truncate(MAX_DISCOVERED_FUNCTIONS);
+        Ok(seeds)
+    }
+
+    /// Deep discovery: lifts every function to follow its calls and constants, so it also finds
+    /// functions that no metadata mentions. Cost is roughly 17 ms per function, which is minutes
+    /// for a game-sized library.
+    pub fn discover_functions(&mut self) -> Result<()> {
+        let seeds = self.discovery_seeds()?;
         super::panic_guard(|| self.discover_from(seeds))
+    }
+
+    /// Fast discovery: names every seed as a function and lifts nothing. Call sites and string
+    /// references are computed later, per function, when something asks for them (see
+    /// [`Program::function_calls`]); `call_graph` and the string scan already fall back to
+    /// lifting the functions that discovery did not cache.
+    pub fn discover_functions_fast(&mut self) -> Result<()> {
+        let seeds = self.discovery_seeds()?;
+        super::panic_guard(|| {
+            for address in seeds {
+                if self.is_code_address(address) {
+                    // One bad seed must not hide the rest.
+                    let _ = self.discovered_function(address);
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Uses fast discovery when the container lists function starts (the list is then treated as
+    /// complete, the same rule deep discovery uses to skip stray constants) and deep discovery
+    /// otherwise. Returns `true` when the fast path was taken.
+    pub fn discover_functions_auto(&mut self) -> Result<bool> {
+        if self.start_hints.len() >= MIN_STRUCTURED_HINTS {
+            self.discover_functions_fast()?;
+            Ok(true)
+        } else {
+            self.discover_functions()?;
+            Ok(false)
+        }
+    }
+
+    /// `(callee, call site)` pairs of one function. Lifts only that function, once; the result is
+    /// cached so the call graph reuses it.
+    pub fn function_calls(&mut self, address: u64) -> Result<Vec<(u64, u64)>> {
+        if let Some(calls) = self.call_cache.get(&address) {
+            return Ok(calls.clone());
+        }
+        let sym = self.discovered_function(address)?;
+        let calls = match self.flow_facts(sym)? {
+            Some(mut facts) => std::mem::take(&mut facts.calls),
+            None => Vec::new(),
+        };
+        self.call_cache.insert(address, calls.clone());
+        Ok(calls)
     }
 
     fn arm64_prologue_seeds(&self) -> Result<Vec<u64>> {

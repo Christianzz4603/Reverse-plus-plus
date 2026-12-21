@@ -15,6 +15,11 @@ crate-type = ["rlib", "cdylib", "staticlib"]
 name = "ghidra-rust-worker"
 path = "src/bin/ghidra-rust-worker.rs"
 
+# Headless command line (Termux, SSH, scripts).
+[[bin]]
+name = "reversepp"
+path = "src/bin/reversepp.rs"
+
 [dependencies]
 cpp_demangle = { version = "0.5.1", optional = true }
 lzma-rs = "0.3"
@@ -53,6 +58,8 @@ debug = true
 default = ["demangle", "all-processors", "lumina"]
 desktop = ["demangle", "all-processors", "lumina"]
 mobile = ["demangle", "aarch64", "arm", "x86"]
+# The headless CLI for Termux: the mobile processors plus Dalvik, so APK/DEX files open too.
+termux = ["demangle", "aarch64", "arm", "x86", "dalvik"]
 demangle = ["dep:cpp_demangle", "dep:rustc-demangle"]
 # Online Lumina client (HTTP + TLS). Off for the mobile profile, which has no C compiler for the TLS library
 lumina = ["dep:ureq"]

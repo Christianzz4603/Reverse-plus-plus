@@ -31,6 +31,8 @@ rustc-demangle = { version = "0.1.28", optional = true }
 fast-flirt = "0.2.2"
 serde_json = "1"
 ureq = { version = "2.12", optional = true }
+# Line editing, history and tab completion for the `reversepp` shell.
+rustyline = { version = "14", default-features = false, features = ["with-file-history"] }
 
 [dev-dependencies]
 # Used only by the `decomp` example's allocation-site tracker (memory diagnostics).

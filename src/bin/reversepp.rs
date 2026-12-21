@@ -7,27 +7,35 @@
 //!   reversepp libgame.so -c "functions --jni; decompile Java_com_game_Native_init"
 //!   reversepp libgame.so -s mods.rpp
 //!
-//! Commands are also read from standard input when it is not a terminal, so
-//! `echo "strings premium" | reversepp libgame.so` works.
+//! In a terminal it clears the screen, shows live progress ("Reversing functions...") and colours
+//! its output. When output is piped, redirected or `--json`, it prints plain text only.
 
 use std::collections::HashMap;
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use ghidra_decompiler::Program;
 use ghidra_decompiler::intelligence::BinaryIntelligence;
 use ghidra_decompiler::patch::PatchableImage;
+use rustyline::completion::{Completer, Pair};
+use rustyline::error::ReadlineError;
+use rustyline::highlight::Highlighter;
+use rustyline::hint::Hinter;
+use rustyline::history::DefaultHistory;
+use rustyline::validate::Validator;
+use rustyline::{CompletionType, Config, Context, Editor, Helper};
 use serde_json::json;
 
 const STACK_SIZES: [usize; 4] = [256 << 20, 64 << 20, 16 << 20, 4 << 20];
 
 const HELP: &str = "\
-Reverse++ headless shell
-
 FILES
-  open <file> [--deep]        open a binary (or just type its path) (ELF .so, PE, Mach-O, DEX, class, pyc, ...)
+  open <file> [--deep]        open a binary (or just type its path)
   apk-libs <apk>              list the native libraries inside an APK
   apk-extract <apk> <lib> [dir]   extract one library (name or part of it) and open it
   info                        file, architecture, function count, timings
@@ -45,7 +53,7 @@ ANALYSIS
   strings [text] [--limit N]  strings in the binary
   analyze <dir> [--limit N] [--budget SECONDS]   decompile many functions into <dir>/<name>.c
 
-PATCHING (changes stay in memory until `save`)
+PATCHING
   ret1 <fn|addr>              make the function return 1 / true
   ret0 <fn|addr>              make the function return 0 / false
   ret <fn|addr> <hex value>   make the function return a constant
@@ -57,30 +65,361 @@ PATCHING (changes stay in memory until `save`)
   save [path]                 write the patched file (default: <file>.patched)
 
 OTHER
+  clear                       clear the screen
   help, quit
 
-Options: -c \"cmd; cmd\"  -s script  --json  --deep  --time  -q  -V  -h
+Options: -c \"cmd; cmd\"  -s script  --json  --deep  --time  --no-color  -q  -V  -h
 An address is hex (0x1234 or 1234). A function can be a full name or any unique part of one.
+Patches stay in memory until `save`. Tab completes commands and function names.
 ";
+
+// ---------------------------------------------------------------- terminal look
+
+type Rgb = (u8, u8, u8);
+const VIOLET: Rgb = (157, 124, 255);
+const TEAL: Rgb = (34, 229, 201);
+const PINK: Rgb = (255, 92, 170);
+const GREEN: Rgb = (74, 222, 128);
+const RED: Rgb = (255, 107, 107);
+const AMBER: Rgb = (255, 184, 61);
+const BLUE: Rgb = (92, 168, 255);
+const DIM: Rgb = (138, 147, 168);
+const WHITE: Rgb = (232, 235, 244);
+const LILAC: Rgb = (196, 181, 253);
+
+/// Colours on standard output (a terminal, and NO_COLOR not set).
+static COLOR: AtomicBool = AtomicBool::new(false);
+/// Live status lines and spinners on standard error (a terminal, not `--json`).
+static FANCY: AtomicBool = AtomicBool::new(false);
+
+fn paint(color: Rgb, text: &str) -> String {
+    if COLOR.load(Ordering::Relaxed) {
+        format!("\x1b[38;2;{};{};{}m{text}\x1b[0m", color.0, color.1, color.2)
+    } else {
+        text.to_string()
+    }
+}
+
+fn paint_bold(color: Rgb, text: &str) -> String {
+    if COLOR.load(Ordering::Relaxed) {
+        format!("\x1b[1;38;2;{};{};{}m{text}\x1b[0m", color.0, color.1, color.2)
+    } else {
+        text.to_string()
+    }
+}
+
+/// Same as `paint`, for text that goes to standard error.
+fn epaint(color: Rgb, text: &str) -> String {
+    if FANCY.load(Ordering::Relaxed) {
+        format!("\x1b[38;2;{};{};{}m{text}\x1b[0m", color.0, color.1, color.2)
+    } else {
+        text.to_string()
+    }
+}
+
+fn gradient(text: &str, from: Rgb, to: Rgb) -> String {
+    if !COLOR.load(Ordering::Relaxed) {
+        return text.to_string();
+    }
+    let count = text.chars().count().max(2) - 1;
+    let lerp = |a: u8, b: u8, step: usize| (a as f32 + (b as f32 - a as f32) * step as f32 / count as f32) as u8;
+    let mut out = String::new();
+    for (index, character) in text.chars().enumerate() {
+        if character == ' ' {
+            out.push(' ');
+        } else {
+            out.push_str(&format!(
+                "\x1b[1;38;2;{};{};{}m{character}",
+                lerp(from.0, to.0, index),
+                lerp(from.1, to.1, index),
+                lerp(from.2, to.2, index)
+            ));
+        }
+    }
+    out.push_str("\x1b[0m");
+    out
+}
+
+fn clear_screen() {
+    if COLOR.load(Ordering::Relaxed) {
+        print!("\x1b[2J\x1b[3J\x1b[H");
+        let _ = std::io::stdout().flush();
+    }
+}
+
+fn banner() {
+    let logo = ["┏━┓┏━╸╻ ╻┏━╸┏━┓┏━┓┏━╸", "┣┳┛┣╸ ┃┏┛┣╸ ┣┳┛┗━┓┣╸  ╺╋╸╺╋╸", "╹┗╸┗━╸┗┛ ┗━╸╹┗╸┗━┛┗━╸"];
+    println!();
+    for line in logo {
+        println!("  {}", gradient(line, VIOLET, TEAL));
+    }
+    println!();
+    println!(
+        "  {}  {}",
+        paint_bold(WHITE, &format!("v{}", env!("CARGO_PKG_VERSION"))),
+        paint(DIM, "decompile · inspect · patch")
+    );
+    println!(
+        "  {} {}  {} {}  {} {}",
+        paint(TEAL, "open <file>"),
+        paint(DIM, "load"),
+        paint(TEAL, "help"),
+        paint(DIM, "commands"),
+        paint(TEAL, "quit"),
+        paint(DIM, "leave")
+    );
+    println!();
+}
+
+fn clip(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.to_string()
+    } else {
+        let mut cut: String = text.chars().take(max.saturating_sub(1)).collect();
+        cut.push('…');
+        cut
+    }
+}
+
+/// A rounded box with a title and `label  value` rows.
+fn panel(title: &str, rows: &[(&str, String)]) {
+    let label_width = 10;
+    let value_width = 30;
+    let inner = label_width + 1 + value_width;
+    let title = clip(title, inner - 3);
+    let fill = "─".repeat(inner + 1 - title.chars().count() - 2);
+    println!("  {}", paint(VIOLET, &format!("╭─ {}", paint_bold(WHITE, &title))) + &paint(VIOLET, &format!(" {fill}╮")));
+    for (label, value) in rows {
+        let value = clip(value, value_width);
+        let pad = " ".repeat(value_width - value.chars().count());
+        println!(
+            "  {} {} {}{} {}",
+            paint(VIOLET, "│"),
+            paint(DIM, &format!("{label:<label_width$}")),
+            paint(WHITE, &value),
+            pad,
+            paint(VIOLET, "│")
+        );
+    }
+    println!("  {}", paint(VIOLET, &format!("╰{}╯", "─".repeat(inner + 2))));
+}
+
+/// A line of status text with a spinner, shown while the engine works (standard error only).
+struct Task {
+    label: String,
+    stop: Arc<AtomicBool>,
+    message: Arc<Mutex<String>>,
+    handle: Option<JoinHandle<()>>,
+    started: Instant,
+}
+
+impl Task {
+    fn start(label: &str) -> Task {
+        let stop = Arc::new(AtomicBool::new(false));
+        let message = Arc::new(Mutex::new(String::new()));
+        let started = Instant::now();
+        let handle = if FANCY.load(Ordering::Relaxed) {
+            let (stop, message, label) = (stop.clone(), message.clone(), label.to_string());
+            Some(std::thread::spawn(move || {
+                const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+                let mut frame = 0usize;
+                while !stop.load(Ordering::Relaxed) {
+                    let extra = message.lock().map(|text| text.clone()).unwrap_or_default();
+                    eprint!(
+                        "\r\x1b[K  {} {}{} {}",
+                        epaint(VIOLET, FRAMES[frame % FRAMES.len()]),
+                        epaint(WHITE, &label),
+                        epaint(DIM, "..."),
+                        epaint(DIM, &format!("{extra}{}{:.1}s", if extra.is_empty() { "" } else { "  " }, started.elapsed().as_secs_f64()))
+                    );
+                    let _ = std::io::stderr().flush();
+                    frame += 1;
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+            }))
+        } else {
+            None
+        };
+        Task { label: label.to_string(), stop, message, handle, started }
+    }
+
+    fn update(&self, text: &str) {
+        if let Ok(mut message) = self.message.lock() {
+            *message = text.to_string();
+        }
+    }
+
+    fn halt(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+            eprint!("\r\x1b[K");
+        }
+    }
+
+    fn finish(mut self, ok: bool, detail: &str) {
+        let was_fancy = self.handle.is_some();
+        self.halt();
+        if was_fancy {
+            let mark = if ok { epaint(GREEN, "✓") } else { epaint(RED, "✗") };
+            eprintln!(
+                "  {} {} {} {}",
+                mark,
+                epaint(WHITE, &self.label),
+                epaint(DIM, detail),
+                epaint(DIM, &format!("({:.2}s)", self.started.elapsed().as_secs_f64()))
+            );
+        }
+    }
+}
+
+impl Drop for Task {
+    fn drop(&mut self) {
+        self.halt();
+    }
+}
+
+type Res<T> = Result<T, String>;
+
+/// Runs `work` under a spinner and prints `✓ label detail (time)` when it finishes.
+fn run_task<T>(label: &str, work: impl FnOnce(&Task) -> Res<T>, detail: impl FnOnce(&T) -> String) -> Res<T> {
+    let task = Task::start(label);
+    match work(&task) {
+        Ok(value) => {
+            let text = detail(&value);
+            task.finish(true, &text);
+            Ok(value)
+        }
+        Err(message) => {
+            task.finish(false, "");
+            Err(message)
+        }
+    }
+}
+
+const C_KEYWORDS: [&str; 16] = [
+    "if", "else", "while", "for", "do", "switch", "case", "default", "return", "break", "continue", "goto", "sizeof",
+    "struct", "union", "enum",
+];
+const C_TYPES: [&str; 24] = [
+    "void", "int", "uint", "long", "ulong", "short", "ushort", "char", "uchar", "byte", "bool", "float", "double",
+    "code", "size_t", "undefined", "undefined1", "undefined2", "undefined4", "undefined8", "int8_t", "uint8_t",
+    "int64_t", "uint64_t",
+];
+
+/// Light syntax colouring for pseudocode.
+fn highlight_c(line: &str) -> String {
+    if !COLOR.load(Ordering::Relaxed) {
+        return line.to_string();
+    }
+    let (code, comment) = match line.find("//") {
+        Some(position) => (&line[..position], Some(&line[position..])),
+        None => (line, None),
+    };
+    let chars: Vec<char> = code.chars().collect();
+    let mut out = String::new();
+    let mut index = 0;
+    while index < chars.len() {
+        let character = chars[index];
+        if character == '"' {
+            let mut end = index + 1;
+            while end < chars.len() && chars[end] != '"' {
+                if chars[end] == '\\' {
+                    end += 1;
+                }
+                end += 1;
+            }
+            let end = (end + 1).min(chars.len());
+            out.push_str(&paint(GREEN, &chars[index..end].iter().collect::<String>()));
+            index = end;
+        } else if character.is_ascii_digit() {
+            let mut end = index;
+            while end < chars.len() && (chars[end].is_ascii_alphanumeric() || chars[end] == '.') {
+                end += 1;
+            }
+            out.push_str(&paint(AMBER, &chars[index..end].iter().collect::<String>()));
+            index = end;
+        } else if character.is_alphabetic() || character == '_' {
+            let mut end = index;
+            while end < chars.len() && (chars[end].is_alphanumeric() || chars[end] == '_' || chars[end] == '@') {
+                end += 1;
+            }
+            let word: String = chars[index..end].iter().collect();
+            let next = chars[end..].iter().find(|c| !c.is_whitespace());
+            let colored = if C_KEYWORDS.contains(&word.as_str()) {
+                paint_bold(VIOLET, &word)
+            } else if C_TYPES.contains(&word.as_str()) {
+                paint(TEAL, &word)
+            } else if next == Some(&'(') {
+                paint(BLUE, &word)
+            } else {
+                word
+            };
+            out.push_str(&colored);
+            index = end;
+        } else {
+            out.push(character);
+            index += 1;
+        }
+    }
+    if let Some(comment) = comment {
+        out.push_str(&paint(DIM, comment));
+    }
+    out
+}
+
+fn mnemonic_color(mnemonic: &str) -> Rgb {
+    let lower = mnemonic.to_ascii_lowercase();
+    let m = lower.as_str();
+    if m.starts_with("nop") {
+        DIM
+    } else if m.starts_with("ret") || m == "eret" || m.starts_with("return") {
+        RED
+    } else if matches!(m, "call" | "callq" | "bl" | "blr" | "blx" | "blraa" | "blrab" | "jal" | "jalr")
+        || m.starts_with("invoke")
+    {
+        BLUE
+    } else if m.starts_with('j')
+        || m.starts_with("goto")
+        || m.starts_with("if-")
+        || m.starts_with("cb")
+        || m.starts_with("tb")
+        || m.starts_with("b.")
+        || matches!(
+            m,
+            "b" | "br" | "bx" | "beq" | "bne" | "bcs" | "bhs" | "bcc" | "blo" | "bmi" | "bpl" | "bvs" | "bvc" | "bhi"
+                | "bls" | "bge" | "blt" | "bgt" | "ble" | "bal"
+        )
+    {
+        AMBER
+    } else {
+        LILAC
+    }
+}
+
+fn print_help() {
+    for line in HELP.lines() {
+        let is_section = !line.is_empty() && !line.starts_with(' ') && line.chars().all(|c| c.is_ascii_uppercase() || c == ' ');
+        if is_section {
+            println!("{}", paint_bold(VIOLET, line));
+        } else if line.starts_with("  ") {
+            let trimmed = line.trim_start();
+            match trimmed.find("  ") {
+                Some(split) => println!("  {}{}", paint(TEAL, &trimmed[..split]), paint(DIM, &trimmed[split..])),
+                None => println!("  {}", paint(TEAL, trimmed)),
+            }
+        } else {
+            println!("{}", paint(DIM, line));
+        }
+    }
+}
+
+// ---------------------------------------------------------------- helpers
 
 struct Func {
     name: String,
     address: u64,
 }
-
-struct Session {
-    program: Option<Program>,
-    path: Option<PathBuf>,
-    functions: Vec<Func>,
-    image: Option<PatchableImage>,
-    callers: Option<HashMap<u64, Vec<u64>>>,
-    arch: String,
-    discovery: String,
-    json: bool,
-    deep: bool,
-}
-
-type Res<T> = Result<T, String>;
 
 fn parse_address(text: &str) -> Option<u64> {
     let hex = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X"));
@@ -225,12 +564,29 @@ fn extract_apk_entry(apk: &Path, entry: &str, out_dir: Option<&Path>) -> Res<Pat
     Ok(out)
 }
 
+// ---------------------------------------------------------------- session
+
+struct Session {
+    program: Option<Program>,
+    path: Option<PathBuf>,
+    functions: Vec<Func>,
+    /// Bumped on every open so the line editor knows to refresh its completion list.
+    generation: u64,
+    image: Option<PatchableImage>,
+    callers: Option<HashMap<u64, Vec<u64>>>,
+    arch: String,
+    discovery: String,
+    json: bool,
+    deep: bool,
+}
+
 impl Session {
     fn new(json: bool, deep: bool) -> Session {
         Session {
             program: None,
             path: None,
             functions: Vec::new(),
+            generation: 0,
             image: None,
             callers: None,
             arch: String::new(),
@@ -250,43 +606,74 @@ impl Session {
         self.functions.clear();
         self.image = None;
         self.callers = None;
+        self.generation += 1;
+    }
+
+    fn file_label(&self) -> Option<String> {
+        self.path
+            .as_ref()
+            .map(|path| path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned()))
     }
 
     fn open(&mut self, path: &Path, deep: bool) -> Res<()> {
         self.close();
+        let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        let label = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
         let started = Instant::now();
-        let mut program = Program::open(path, None).map_err(|err| format!("cannot open {}: {}", path.display(), err.explain()))?;
-        let opened = started.elapsed();
+        let mut program = run_task(
+            &format!("Loading {label}"),
+            |_| Program::open(path, None).map_err(|err| format!("cannot open {}: {}", path.display(), err.explain())),
+            |_| human_size(size),
+        )?;
+        let loaded = started.elapsed();
+        let force_deep = deep || self.deep;
         let discovery_started = Instant::now();
-        let used_fast = if deep || self.deep {
-            program.discover_functions().map_err(|err| format!("function discovery failed: {}", err.explain()))?;
-            false
-        } else {
-            program.discover_functions_auto().map_err(|err| format!("function discovery failed: {}", err.explain()))?
-        };
+        let used_fast = run_task(
+            "Reversing functions",
+            |_| {
+                let result = if force_deep { program.discover_functions().map(|()| false) } else { program.discover_functions_auto() };
+                result.map_err(|err| format!("function discovery failed: {}", err.explain()))
+            },
+            |fast| (if *fast { "function starts from the binary's metadata" } else { "deep flow analysis" }).to_string(),
+        )?;
         let discovered = discovery_started.elapsed();
-        let mut functions: Vec<Func> = program
-            .functions()
-            .map_err(|err| format!("cannot list functions: {}", err.explain()))?
-            .into_iter()
-            .map(|entry| Func { name: entry.name, address: entry.address })
-            .collect();
+        let mut functions = run_task(
+            "Indexing symbols",
+            |_| {
+                program
+                    .functions()
+                    .map_err(|err| format!("cannot list functions: {}", err.explain()))
+                    .map(|list| list.into_iter().map(|entry| Func { name: entry.name, address: entry.address }).collect::<Vec<Func>>())
+            },
+            |list| format!("{} functions", list.len()),
+        )?;
         functions.sort_by_key(|function| function.address);
         self.arch = program.language_id().to_string();
         self.discovery = format!(
             "{} discovery {:.2}s, load {:.2}s",
             if used_fast { "fast" } else { "deep" },
             discovered.as_secs_f64(),
-            opened.as_secs_f64()
+            loaded.as_secs_f64()
         );
         if !self.json {
-            println!(
-                "{}: {} ({} functions, {})",
-                path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned()),
-                self.arch,
-                functions.len(),
-                self.discovery
-            );
+            if COLOR.load(Ordering::Relaxed) {
+                let named = functions.iter().filter(|f| !is_auto_name(&f.name)).count();
+                let jni = functions.iter().filter(|f| f.name.starts_with("Java_")).count();
+                println!();
+                panel(
+                    &label,
+                    &[
+                        ("size", human_size(size)),
+                        ("arch", self.arch.clone()),
+                        ("functions", format!("{} ({named} named)", functions.len())),
+                        ("jni", jni.to_string()),
+                        ("discovery", format!("{} {:.2}s", if used_fast { "fast" } else { "deep" }, discovered.as_secs_f64())),
+                    ],
+                );
+                println!();
+            } else {
+                println!("{label}: {} ({} functions, {})", self.arch, functions.len(), self.discovery);
+            }
         }
         self.functions = functions;
         self.path = Some(path.to_path_buf());
@@ -340,6 +727,19 @@ impl Session {
                 json!({"file": path.display().to_string(), "size": size, "arch": self.arch, "functions": self.functions.len(),
                        "named": named, "jni": jni, "patchable": patchable, "discovery": self.discovery})
             );
+        } else if COLOR.load(Ordering::Relaxed) {
+            panel(
+                &self.file_label().unwrap_or_default(),
+                &[
+                    ("path", path.display().to_string()),
+                    ("size", human_size(size)),
+                    ("arch", self.arch.clone()),
+                    ("functions", format!("{} ({named} named)", self.functions.len())),
+                    ("jni", jni.to_string()),
+                    ("patchable", (if patchable { "yes" } else { "no" }).to_string()),
+                    ("timing", self.discovery.clone()),
+                ],
+            );
         } else {
             println!("file       {} ({})", path.display(), human_size(size));
             println!("arch       {}", self.arch);
@@ -387,10 +787,22 @@ impl Session {
             println!("{}", json!({"total": total, "functions": list}));
         } else {
             for function in rows {
-                println!("{:#012x}  {}", function.address, function.name);
+                let name = if function.name.starts_with("Java_") {
+                    paint(GREEN, &function.name)
+                } else if contains_ci(&function.name, "il2cpp") {
+                    paint(PINK, &function.name)
+                } else if is_auto_name(&function.name) {
+                    paint(DIM, &function.name)
+                } else {
+                    paint(WHITE, &function.name)
+                };
+                println!("{}  {}", paint(TEAL, &format!("{:#012x}", function.address)), name);
             }
             if total > shown {
-                println!("... {total} matches, showing {shown} (use --limit N, or --limit 0 for all)");
+                println!(
+                    "{}",
+                    paint(DIM, &format!("... {total} matches, showing {shown} (use --limit N, or --limit 0 for all)"))
+                );
             }
         }
         Ok(())
@@ -409,10 +821,14 @@ impl Session {
 
     fn cmd_decompile(&mut self, text: &str) -> Res<()> {
         let address = self.resolve(text)?;
-        let source = self.prog()?.decompile(address).map_err(|err| format!("decompilation failed: {}", err.explain()))?;
-        print!("{source}");
-        if !source.ends_with('\n') {
-            println!();
+        let name = self.function_name(address);
+        let source = run_task(
+            &format!("Translating {} to pseudocode", clip(&name, 28)),
+            |_| self.prog()?.decompile(address).map_err(|err| format!("decompilation failed: {}", err.explain())),
+            |text| format!("{} lines", text.lines().count()),
+        )?;
+        for line in source.lines() {
+            println!("{}", highlight_c(line));
         }
         Ok(())
     }
@@ -421,29 +837,46 @@ impl Session {
         let text = Self::need_one(&args.words, "disasm <fn|addr> [bytes]")?;
         let address = self.resolve(text)?;
         let explicit: Option<u64> = args.words.get(1).and_then(|n| n.parse().ok());
-        let program = self.prog()?;
-        let size = match explicit {
-            Some(size) => size,
-            None => match program.function_size(address) {
-                Ok(size) if size > 0 => size,
-                _ => 64,
-            },
-        };
-        let report = program
-            .disassemble_range_recovering(address, size)
-            .map_err(|err| format!("cannot disassemble {address:#x}: {}", err.explain()))?;
         let name = self.function_name(address);
-        println!("; {name} at {address:#x}, {size} bytes");
+        let (size, report) = run_task(
+            &format!("Disassembling {}", clip(&name, 28)),
+            |_| {
+                let program = self.prog()?;
+                let size = match explicit {
+                    Some(size) => size,
+                    None => match program.function_size(address) {
+                        Ok(size) if size > 0 => size,
+                        _ => 64,
+                    },
+                };
+                let report = program
+                    .disassemble_range_recovering(address, size)
+                    .map_err(|err| format!("cannot disassemble {address:#x}: {}", err.explain()))?;
+                Ok((size, report))
+            },
+            |(_, report)| format!("{} instructions", report.instructions.len()),
+        )?;
+        println!("{}", paint(DIM, &format!("; {name} at {address:#x}, {size} bytes")));
         let mut rows: Vec<(u64, String)> = report
             .instructions
             .iter()
             .map(|i| {
                 let bytes: Vec<String> = i.bytes.iter().map(|b| format!("{b:02x}")).collect();
-                (i.address, format!("{:#010x}  {:<24} {} {}", i.address, bytes.join(" "), i.mnemonic, i.operands))
+                let bytes = bytes.join(" ");
+                (
+                    i.address,
+                    format!(
+                        "{}  {}  {} {}",
+                        paint(TEAL, &format!("{:#010x}", i.address)),
+                        paint(DIM, &format!("{bytes:<24}")),
+                        paint_bold(mnemonic_color(&i.mnemonic), &i.mnemonic.to_string()),
+                        i.operands
+                    ),
+                )
             })
             .collect();
         for gap in &report.gaps {
-            rows.push((gap.address, format!("{:#010x}  <undecoded {} byte(s)>", gap.address, gap.length)));
+            rows.push((gap.address, format!("{:#010x}  {}", gap.address, paint(DIM, &format!("<undecoded {} byte(s)>", gap.length)))));
         }
         rows.sort_by_key(|row| row.0);
         for (_, line) in rows {
@@ -454,16 +887,27 @@ impl Session {
 
     fn cmd_cfg(&mut self, text: &str) -> Res<()> {
         let address = self.resolve(text)?;
-        let graph = BinaryIntelligence::new(self.prog()?)
-            .function_cfg(address)
-            .map_err(|err| format!("cannot build graph: {}", err.explain()))?;
-        println!("; {} blocks, {} edges", graph.blocks.len(), graph.edges.len());
+        let name = self.function_name(address);
+        let graph = run_task(
+            &format!("Building control-flow graph of {}", clip(&name, 22)),
+            |_| {
+                BinaryIntelligence::new(self.prog()?)
+                    .function_cfg(address)
+                    .map_err(|err| format!("cannot build graph: {}", err.explain()))
+            },
+            |graph| format!("{} blocks", graph.blocks.len()),
+        )?;
+        println!("{}", paint(DIM, &format!("; {} blocks, {} edges", graph.blocks.len(), graph.edges.len())));
         for block in &graph.blocks {
-            println!("block {:#x}..{:#x}  ({} instructions)", block.start, block.end, block.instruction_count);
+            println!(
+                "{} {}",
+                paint_bold(VIOLET, &format!("block {:#x}..{:#x}", block.start, block.end)),
+                paint(DIM, &format!("({} instructions)", block.instruction_count))
+            );
             for edge in graph.edges.iter().filter(|edge| edge.from == block.start) {
                 match edge.to {
-                    Some(to) => println!("    {:?} -> {:#x}", edge.kind, to),
-                    None => println!("    {:?} -> (unknown)", edge.kind),
+                    Some(to) => println!("    {} -> {}", paint(AMBER, &format!("{:?}", edge.kind)), paint(TEAL, &format!("{to:#x}"))),
+                    None => println!("    {} -> {}", paint(AMBER, &format!("{:?}", edge.kind)), paint(DIM, "(unknown)")),
                 }
             }
         }
@@ -472,7 +916,12 @@ impl Session {
 
     fn cmd_callees(&mut self, text: &str) -> Res<()> {
         let address = self.resolve(text)?;
-        let calls = self.prog()?.function_calls(address).map_err(|err| format!("cannot analyse {address:#x}: {}", err.explain()))?;
+        let name = self.function_name(address);
+        let calls = run_task(
+            &format!("Finding calls made by {}", clip(&name, 24)),
+            |_| self.prog()?.function_calls(address).map_err(|err| format!("cannot analyse {address:#x}: {}", err.explain())),
+            |calls| format!("{} call sites", calls.len()),
+        )?;
         let mut seen = std::collections::BTreeSet::new();
         let mut rows = Vec::new();
         for (callee, site) in calls {
@@ -488,9 +937,15 @@ impl Session {
             println!("{}", json!(list));
         } else {
             for (site, callee, name) in &rows {
-                println!("{site:#012x}  calls {callee:#012x}  {name}");
+                println!(
+                    "{}  {} {}  {}",
+                    paint(TEAL, &format!("{site:#012x}")),
+                    paint(DIM, "calls"),
+                    paint(TEAL, &format!("{callee:#012x}")),
+                    paint(BLUE, name)
+                );
             }
-            println!("; {} call sites", rows.len());
+            println!("{}", paint(DIM, &format!("; {} call sites", rows.len())));
         }
         Ok(())
     }
@@ -504,10 +959,15 @@ impl Session {
         let addresses: Vec<u64> = self.functions.iter().map(|f| f.address).collect();
         let total = addresses.len();
         let started = Instant::now();
+        let fancy = FANCY.load(Ordering::Relaxed);
+        let task = Task::start("Scanning every function for calls");
         let mut index: HashMap<u64, Vec<u64>> = HashMap::new();
         for (position, caller) in addresses.iter().copied().enumerate() {
-            if position % 1000 == 0 && total > 2000 {
-                eprintln!("; scanning calls {position}/{total} ({:.0}s)", started.elapsed().as_secs_f64());
+            if position % 250 == 0 {
+                task.update(&format!("{position}/{total}"));
+                if !fancy && position % 1000 == 0 && total > 2000 {
+                    eprintln!("; scanning calls {position}/{total} ({:.0}s)", started.elapsed().as_secs_f64());
+                }
             }
             if let Ok(calls) = self.prog()?.function_calls(caller) {
                 for (callee, _) in calls {
@@ -518,6 +978,7 @@ impl Session {
                 }
             }
         }
+        task.finish(true, &format!("{total} functions"));
         self.callers = Some(index);
         Ok(())
     }
@@ -531,9 +992,9 @@ impl Session {
             println!("{}", json!(rows));
         } else {
             for caller in &list {
-                println!("{caller:#012x}  {}", self.function_name(*caller));
+                println!("{}  {}", paint(TEAL, &format!("{caller:#012x}")), paint(BLUE, &self.function_name(*caller)));
             }
-            println!("; {} callers", list.len());
+            println!("{}", paint(DIM, &format!("; {} callers", list.len())));
         }
         Ok(())
     }
@@ -541,7 +1002,11 @@ impl Session {
     fn cmd_strings(&mut self, args: &Args) -> Res<()> {
         let needle = args.words.join(" ").to_ascii_lowercase();
         let limit = args.limit.unwrap_or(100);
-        let strings = self.prog()?.strings().map_err(|err| format!("cannot read strings: {}", err.explain()))?;
+        let strings = run_task(
+            "Extracting strings",
+            |_| self.prog()?.strings().map_err(|err| format!("cannot read strings: {}", err.explain())),
+            |list| format!("{} strings", list.len()),
+        )?;
         let mut total = 0usize;
         let mut rows = Vec::new();
         for entry in &strings {
@@ -558,10 +1023,13 @@ impl Session {
             println!("{}", json!({"total": total, "strings": list}));
         } else {
             for (address, value) in &rows {
-                println!("{address:#012x}  {value}");
+                println!("{}  {}", paint(TEAL, &format!("{address:#012x}")), paint(GREEN, value));
             }
             if total > rows.len() {
-                println!("... {total} matches, showing {} (use --limit N, or --limit 0 for all)", rows.len());
+                println!(
+                    "{}",
+                    paint(DIM, &format!("... {total} matches, showing {} (use --limit N, or --limit 0 for all)", rows.len()))
+                );
             }
         }
         Ok(())
@@ -581,8 +1049,10 @@ impl Session {
         );
         let addresses: Vec<(u64, String)> = self.functions.iter().map(|f| (f.address, f.name.clone())).collect();
         let limit = args.limit.unwrap_or(0);
-        let budget = args.budget.map(std::time::Duration::from_secs);
+        let budget = args.budget.map(Duration::from_secs);
         let started = Instant::now();
+        let fancy = FANCY.load(Ordering::Relaxed);
+        let task = Task::start("Reversing functions to pseudocode");
         let (mut ok, mut failed) = (0usize, 0usize);
         for (index, (address, name)) in addresses.iter().enumerate() {
             if limit != 0 && index >= limit {
@@ -592,8 +1062,11 @@ impl Session {
                 eprintln!("; time budget reached after {index} functions");
                 break;
             }
-            if index % 200 == 0 {
-                eprintln!("; decompiling {index}/{} ({:.0}s)", addresses.len(), started.elapsed().as_secs_f64());
+            if index % 25 == 0 {
+                task.update(&format!("{index}/{} {}", addresses.len(), clip(name, 24)));
+                if !fancy && index % 200 == 0 {
+                    eprintln!("; decompiling {index}/{} ({:.0}s)", addresses.len(), started.elapsed().as_secs_f64());
+                }
             }
             let _ = writeln!(out, "// ===== {name} @ {address:#x} =====");
             match self.prog()?.decompile(*address) {
@@ -608,8 +1081,11 @@ impl Session {
             }
         }
         out.flush().map_err(|err| format!("cannot write {}: {err}", out_path.display()))?;
+        task.finish(true, &format!("{ok} ok, {failed} failed"));
         println!(
-            "{ok} decompiled, {failed} failed in {:.1}s -> {}",
+            "{} decompiled, {} failed in {:.1}s -> {}",
+            paint(GREEN, &ok.to_string()),
+            failed,
             started.elapsed().as_secs_f64(),
             out_path.display()
         );
@@ -626,7 +1102,7 @@ impl Session {
 
     fn patch_done(&mut self, result: ghidra_decompiler::error::Result<()>, what: &str) -> Res<()> {
         result.map_err(|err| format!("patch failed: {}", err.explain()))?;
-        println!("ok: {what} (in memory; run `save` to write the file)");
+        println!("{} {what} {}", paint(GREEN, "✓"), paint(DIM, "(in memory; run `save` to write the file)"));
         Ok(())
     }
 
@@ -676,12 +1152,12 @@ impl Session {
             }
             "undo" => {
                 self.image()?.undo();
-                println!("ok: last patch undone");
+                println!("{} last patch undone", paint(GREEN, "✓"));
                 Ok(())
             }
             "revert" => {
                 self.image()?.revert_all();
-                println!("ok: all patches reverted");
+                println!("{} all patches reverted", paint(GREEN, "✓"));
                 Ok(())
             }
             "patches" => {
@@ -696,8 +1172,12 @@ impl Session {
                 };
                 let image = self.image()?;
                 image.fix_pe_checksum();
-                image.save(&target).map_err(|err| format!("cannot save {}: {}", target.display(), err.explain()))?;
-                println!("saved {}", target.display());
+                run_task(
+                    "Writing patched file",
+                    |_| image.save(&target).map_err(|err| format!("cannot save {}: {}", target.display(), err.explain())),
+                    |_| target.display().to_string(),
+                )?;
+                println!("{} saved {}", paint(GREEN, "✓"), target.display());
                 Ok(())
             }
             _ => Err(format!("unknown patch command {command}")),
@@ -715,7 +1195,10 @@ impl Session {
         let args = parse_args(rest);
         match command {
             "quit" | "exit" | "q" => return Ok(false),
-            "help" | "?" | "h" => print!("{HELP}"),
+            "help" | "?" | "h" => print_help(),
+            "clear" | "cls" => {
+                clear_screen();
+            }
             "open" | "load" => {
                 if args.words.is_empty() {
                     return Err("usage: open <file> [--deep]".to_string());
@@ -725,9 +1208,12 @@ impl Session {
                 if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("apk")) {
                     if let Ok(libs) = list_apk_libs(&path) {
                         if !libs.is_empty() && !self.json {
-                            println!("{} has {} native libraries; to analyse game code use apk-extract:", path.display(), libs.len());
+                            println!(
+                                "{}",
+                                paint(AMBER, &format!("{} has {} native libraries; to analyse game code use apk-extract:", path.display(), libs.len()))
+                            );
                             for (name, size) in libs.iter().take(6) {
-                                println!("    {name}  ({})", human_size(*size));
+                                println!("    {}  {}", paint(GREEN, name), paint(DIM, &format!("({})", human_size(*size))));
                             }
                         }
                     }
@@ -743,9 +1229,9 @@ impl Session {
                     println!("{}", json!(list));
                 } else {
                     for (name, size) in &libs {
-                        println!("{name}  ({})", human_size(*size));
+                        println!("{}  {}", paint(GREEN, name), paint(DIM, &format!("({})", human_size(*size))));
                     }
-                    println!("; {} native libraries", libs.len());
+                    println!("{}", paint(DIM, &format!("; {} native libraries", libs.len())));
                 }
             }
             "apk-extract" => {
@@ -761,8 +1247,11 @@ impl Session {
                     println!("{} libraries match; using {entry} (arm64 first)", matches.len());
                 }
                 let dir = args.words.get(2).map(PathBuf::from);
-                let out = extract_apk_entry(&apk, &entry, dir.as_deref())?;
-                println!("extracted {}", out.display());
+                let out = run_task(
+                    &format!("Extracting {}", clip(&entry, 30)),
+                    |_| extract_apk_entry(&apk, &entry, dir.as_deref()),
+                    |out| out.display().to_string(),
+                )?;
                 self.open(&out, false)?;
             }
             "info" => self.cmd_info()?,
@@ -792,6 +1281,72 @@ impl Session {
     }
 }
 
+// ---------------------------------------------------------------- line editor
+
+const COMMANDS: [&str; 30] = [
+    "open", "close", "info", "functions", "find", "where", "decompile", "disasm", "cfg", "callees", "callers",
+    "strings", "analyze", "apk-libs", "apk-extract", "ret1", "ret0", "ret", "nop", "invert", "bytes", "patches",
+    "undo", "revert", "save", "clear", "help", "quit", "dec", "dis",
+];
+const TAKES_FUNCTION: [&str; 13] =
+    ["decompile", "dec", "d", "disasm", "dis", "cfg", "callees", "callers", "xrefs", "ret1", "ret0", "ret", "find"];
+
+/// Tab completion for commands and, after a function command, function names.
+struct Shell {
+    names: Arc<Mutex<Vec<String>>>,
+}
+
+impl Completer for Shell {
+    type Candidate = Pair;
+
+    fn complete(&self, line: &str, pos: usize, _context: &Context<'_>) -> rustyline::Result<(usize, Vec<Pair>)> {
+        let prefix = &line[..pos];
+        match prefix.rfind(' ') {
+            None => {
+                let matches = COMMANDS
+                    .iter()
+                    .filter(|command| command.starts_with(prefix))
+                    .map(|command| Pair { display: command.to_string(), replacement: format!("{command} ") })
+                    .collect();
+                Ok((0, matches))
+            }
+            Some(space) => {
+                let command = prefix.split_whitespace().next().unwrap_or("");
+                if !TAKES_FUNCTION.contains(&command) {
+                    return Ok((pos, Vec::new()));
+                }
+                let word = &prefix[space + 1..];
+                let names = self.names.lock().map(|names| names.clone()).unwrap_or_default();
+                let matches = names
+                    .iter()
+                    .filter(|name| name.starts_with(word))
+                    .take(60)
+                    .map(|name| Pair { display: name.clone(), replacement: name.clone() })
+                    .collect();
+                Ok((space + 1, matches))
+            }
+        }
+    }
+}
+
+impl Hinter for Shell {
+    type Hint = String;
+}
+impl Highlighter for Shell {}
+impl Validator for Shell {}
+impl Helper for Shell {}
+
+fn history_path() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".reversepp_history"))
+}
+
+fn make_prompt(session: &Session) -> String {
+    let name = session.file_label().unwrap_or_else(|| "reversepp".to_string());
+    format!("{} {} ", paint_bold(VIOLET, &clip(&name, 26)), paint_bold(TEAL, "❯"))
+}
+
+// ---------------------------------------------------------------- main
+
 fn real_main() -> ExitCode {
     let mut file: Option<String> = None;
     let mut commands: Vec<String> = Vec::new();
@@ -799,11 +1354,13 @@ fn real_main() -> ExitCode {
     let mut deep = false;
     let mut timing = false;
     let mut quiet = false;
+    let mut no_color = std::env::var_os("NO_COLOR").is_some();
     let mut iter = std::env::args().skip(1);
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "-h" | "--help" => {
-                print!("{HELP}");
+                COLOR.store(std::io::stdout().is_terminal() && !no_color, Ordering::Relaxed);
+                print_help();
                 return ExitCode::SUCCESS;
             }
             "-V" | "--version" => {
@@ -833,6 +1390,7 @@ fn real_main() -> ExitCode {
             "--json" => json = true,
             "--deep" => deep = true,
             "--time" => timing = true,
+            "--no-color" => no_color = true,
             "-q" | "--quiet" => quiet = true,
             other if other.starts_with('-') => {
                 eprintln!("error: unknown option {other} (try --help)");
@@ -849,6 +1407,16 @@ fn real_main() -> ExitCode {
         }
     }
 
+    let term_ok = std::env::var("TERM").map_or(true, |term| term != "dumb");
+    COLOR.store(std::io::stdout().is_terminal() && !no_color && !json && term_ok, Ordering::Relaxed);
+    FANCY.store(std::io::stderr().is_terminal() && !no_color && !json && term_ok, Ordering::Relaxed);
+
+    let interactive = commands.is_empty() && std::io::stdin().is_terminal();
+    if interactive && !quiet && COLOR.load(Ordering::Relaxed) {
+        clear_screen();
+        banner();
+    }
+
     let mut session = Session::new(json, deep);
     let mut failed = false;
     let mut execute = |session: &mut Session, line: &str| -> bool {
@@ -860,7 +1428,7 @@ fn real_main() -> ExitCode {
         match outcome {
             Ok(keep_going) => keep_going,
             Err(message) => {
-                eprintln!("error: {message}");
+                eprintln!("{} {message}", epaint(RED, "✗ error:"));
                 failed = true;
                 true
             }
@@ -879,26 +1447,68 @@ fn real_main() -> ExitCode {
         return if failed { ExitCode::from(1) } else { ExitCode::SUCCESS };
     }
 
-    let interactive = std::io::stdin().is_terminal();
-    if interactive && !quiet {
-        println!("Reverse++ {}  (type help, quit to leave)", env!("CARGO_PKG_VERSION"));
+    if !interactive {
+        // Piped input: one command per line, no prompt, no decoration.
+        let stdin = std::io::stdin();
+        for line in stdin.lock().lines() {
+            let Ok(line) = line else { break };
+            if !execute(&mut session, &line) {
+                break;
+            }
+        }
+        return if failed { ExitCode::from(1) } else { ExitCode::SUCCESS };
     }
-    let stdin = std::io::stdin();
-    let mut lines = stdin.lock().lines();
+
+    let names = Arc::new(Mutex::new(Vec::<String>::new()));
+    let config = Config::builder().auto_add_history(true).completion_type(CompletionType::List).build();
+    let mut editor: Editor<Shell, DefaultHistory> = match Editor::with_config(config) {
+        Ok(editor) => editor,
+        Err(err) => {
+            eprintln!("error: cannot start the line editor: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    editor.set_helper(Some(Shell { names: names.clone() }));
+    let history = history_path();
+    if let Some(path) = &history {
+        let _ = editor.load_history(path);
+    }
+    let mut known_generation = u64::MAX;
     loop {
-        if interactive {
-            print!("reversepp> ");
-            let _ = std::io::stdout().flush();
+        if known_generation != session.generation {
+            known_generation = session.generation;
+            if let Ok(mut list) = names.lock() {
+                *list = session.functions.iter().filter(|f| !is_auto_name(&f.name)).map(|f| f.name.clone()).collect();
+            }
         }
-        let Some(Ok(line)) = lines.next() else { break };
-        if !execute(&mut session, &line) {
-            break;
+        match editor.readline(&make_prompt(&session)) {
+            Ok(line) => {
+                if !execute(&mut session, &line) {
+                    break;
+                }
+            }
+            Err(ReadlineError::Interrupted) => {
+                println!("{}", paint(DIM, "(Ctrl+C: type quit to leave)"));
+            }
+            Err(ReadlineError::Eof) => break,
+            Err(_) => break,
         }
     }
-    if failed && !interactive { ExitCode::from(1) } else { ExitCode::SUCCESS }
+    if let Some(path) = &history {
+        let _ = editor.save_history(path);
+    }
+    ExitCode::SUCCESS
 }
 
 fn main() -> ExitCode {
+    // Writing to a closed pipe (`reversepp ... | head`) should end quietly.
+    std::panic::set_hook(Box::new(|info| {
+        let text = info.to_string();
+        if text.contains("Broken pipe") || text.contains("failed printing") {
+            std::process::exit(0);
+        }
+        eprintln!("{text}");
+    }));
     // The decompiler recurses deeply on large functions; fall back to smaller stacks if the
     // system refuses a big one.
     for stack in STACK_SIZES {

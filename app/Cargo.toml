@@ -38,5 +38,8 @@ log = "0.4"
 
 [profile.release]
 opt-level = 3
-lto = "thin"
+# The decompiler engine is the hot path on a phone, so build it like the engine's own release
+# profile (fat LTO, one codegen unit) instead of thin LTO with the default 16 units.
+lto = "fat"
+codegen-units = 1
 strip = "symbols"

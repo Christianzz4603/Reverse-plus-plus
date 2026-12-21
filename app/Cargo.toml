@@ -19,6 +19,10 @@ crate-type = ["rlib", "cdylib"]
 name = "reverse-pp-app"
 path = "src/main.rs"
 
+[dependencies]
+# Lists and extracts the native libraries inside an APK.
+zip = { version = "4", default-features = false, features = ["deflate"] }
+
 # Desktop: no `lumina` (HTTP/TLS client), which keeps the dependency tree pure Rust.
 [target.'cfg(not(target_os = "android"))'.dependencies]
 ghidra-decompiler = { path = "..", default-features = false, features = ["demangle", "all-processors"] }

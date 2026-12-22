@@ -70,7 +70,9 @@ async function exercise(name, viewport, expectLayout) {
   await goView('asm');
   await page.waitForFunction(() => document.querySelectorAll('#asmbox .ins').length > 0, { timeout: 60000 });
   check((await count(page, '#asmbox .ins')) > 0, name + ': disassembly rendered');
-  await page.click('#asmbox .ins');
+  // Tap the visible left part of the row (the row itself can be wider than a phone screen).
+  const point = await page.evaluate(() => { const r = document.querySelector('#asmbox .ins').getBoundingClientRect(); return { x: Math.max(r.left, 0) + 24, y: r.top + r.height / 2 }; });
+  await page.mouse.click(point.x, point.y);
   check(await visible(page, '#selbar'), name + ': tapping an instruction shows the patch bar');
 
   await goView('graph');

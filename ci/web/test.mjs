@@ -137,9 +137,14 @@ await desktop.setViewport({ width: 1440, height: 900, deviceScaleFactor: 1, isMo
 await desktop.waitForFunction(() => document.body.dataset.layout === 'desktop', { timeout: 5000 });
 await desktop.click('#side-hdr-tabs .tab[data-s="patch"]');
 await desktop.waitForSelector('#paddr');
+const patchCalls = [];
+desktop.on('response', (r) => { if (r.url().includes('/api/patch')) patchCalls.push(r.status()); });
 const patchButton = await desktop.evaluateHandle(() => [...document.querySelectorAll('#sidebody .btn')].find((b) => b.textContent === 'Return true'));
+const before = await desktop.evaluate((b) => { const r = b.getBoundingClientRect(); const hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2); return { addr: document.querySelector('#paddr').value, rect: [r.x, r.y, r.width, r.height], hit: hit && (hit.tagName + '.' + hit.className + '#' + hit.id), fn: window.__rpp.fn }; }, patchButton);
+console.log('patch button: ' + JSON.stringify(before));
 await patchButton.click();
 const patched = await desktop.waitForFunction(() => document.querySelector('#out').textContent.includes('now returns'), { timeout: 20000 }).then(() => true).catch(() => false);
+if (!patched) console.log('patch responses: ' + JSON.stringify(patchCalls) + ', status text: ' + (await desktop.evaluate(() => document.querySelector('#stext').textContent)));
 if (!patched) console.log('output log was:\n' + (await desktop.evaluate(() => document.querySelector('#out').textContent)).slice(-900));
 check(patched, 'desktop: "Return true" patch applied from the UI');
 await desktop.screenshot({ path: 'shots/desktop-patch.png' });

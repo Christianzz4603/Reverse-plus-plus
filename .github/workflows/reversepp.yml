@@ -56,8 +56,12 @@ jobs:
           mkdir -p dist
           cp target/aarch64-linux-android/release/reversepp dist/reversepp-aarch64-linux-android
           "$TOOLCHAIN/llvm-strip" dist/reversepp-aarch64-linux-android
+          # The full build carries every processor definition the engine has (39 families instead of 4).
+          cargo build --release --bin reversepp --target aarch64-linux-android --no-default-features --features "demangle,all-processors"
+          cp target/aarch64-linux-android/release/reversepp dist/reversepp-full-aarch64-linux-android
+          "$TOOLCHAIN/llvm-strip" dist/reversepp-full-aarch64-linux-android
           cp ci/termux/install-termux.sh dist/install-termux.sh
-          (cd dist && sha256sum reversepp-aarch64-linux-android > reversepp-aarch64-linux-android.sha256)
+          (cd dist && sha256sum reversepp-aarch64-linux-android > reversepp-aarch64-linux-android.sha256 && sha256sum reversepp-full-aarch64-linux-android > reversepp-full-aarch64-linux-android.sha256)
           ls -l dist
           file dist/reversepp-aarch64-linux-android || true
       - uses: actions/upload-artifact@v4

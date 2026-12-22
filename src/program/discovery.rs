@@ -144,6 +144,27 @@ impl Program {
         }
     }
 
+    /// Names the callees of one function that are not functions yet. This is how functions that the
+    /// container metadata does not list get found: whatever a known function calls is a function.
+    /// Returns the addresses of the functions it created.
+    pub fn discover_callees(&mut self, address: u64) -> Result<Vec<u64>> {
+        let calls = self.function_calls(address)?;
+        let mut seen = std::collections::BTreeSet::new();
+        let mut created = Vec::new();
+        for (callee, _) in calls {
+            if !seen.insert(callee) || !self.is_code_address(callee) {
+                continue;
+            }
+            if matches!(self.find_function_at(callee), Ok(Some(_))) {
+                continue;
+            }
+            if self.discovered_function(callee).is_ok() {
+                created.push(callee);
+            }
+        }
+        Ok(created)
+    }
+
     /// `(callee, call site)` pairs of one function. Lifts only that function, once; the result is
     /// cached so the call graph reuses it.
     pub fn function_calls(&mut self, address: u64) -> Result<Vec<(u64, u64)>> {

@@ -94,10 +94,21 @@ body:not([data-layout=phone]) #sheetbg{align-items:center}body:not([data-layout=
 #sheet>header{display:flex;align-items:center;gap:8px;padding:10px 14px;border-bottom:1px solid var(--line)}#sheet>header h2{margin:0;font-size:1.05em;flex:1}
 .hint{color:var(--dim);font-size:.85em;padding:6px 12px}
 .splitter{position:absolute;z-index:5}
+#boot{position:fixed;inset:0;z-index:100;background:var(--bg);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;padding:24px;text-align:center}
+#boot.hide{display:none}
+#boot h1{margin:0;font-size:1.8em}#boot h1 b{background:linear-gradient(90deg,var(--violet),var(--teal));-webkit-background-clip:text;background-clip:text;color:transparent}
+#boot ul{list-style:none;padding:0;margin:0;text-align:left;font-family:var(--mono);font-size:.92em;max-width:540px;width:100%}
+#boot li{padding:5px 0;color:var(--dim)}#boot li.ok{color:var(--green)}#boot li.bad{color:var(--red)}#boot li.run{color:var(--amber)}
+#boot .msg{max-width:540px;color:var(--dim);white-space:pre-wrap;text-align:left}
+#busybar{display:none;position:fixed;left:8px;right:8px;top:calc(env(safe-area-inset-top) + 56px);z-index:40;align-items:center;gap:8px;padding:8px 12px;border-radius:12px;background:#2a2112;border:1px solid #6b5420;color:var(--amber);font-size:.9em;box-shadow:0 6px 24px #000a}
+#busybar.on{display:flex}
 </style>
 </head>
 <body data-layout="desktop" data-view="code" data-show="funcs">
 <div id="progress"></div>
+<div id="boot"><h1>Reverse<b>++</b></h1><ul id="boot-steps"></ul><div class="msg" id="boot-msg"></div>
+  <div class="tl" style="justify-content:center"><button class="btn pri" id="boot-retry" style="display:none">Retry</button><button class="btn" id="boot-copy" style="display:none">Copy details</button></div></div>
+<div id="busybar"></div>
 <div id="app">
 <div id="top">
   <span class="logo">Reverse<b>++</b></span>
@@ -169,16 +180,17 @@ addEventListener('resize',detect);addEventListener('orientationchange',()=>setTi
 if(window.visualViewport)visualViewport.addEventListener('resize',detect);
 matchMedia('(pointer:coarse)').addEventListener&&matchMedia('(pointer:coarse)').addEventListener('change',detect);
 /* ---------- api ---------- */
+const NETMSG='Cannot reach the Reverse++ server. In Termux, Android may have paused it while the browser was in front: run termux-wake-lock, or keep Termux visible in split-screen.';
 let pollT=null;
 function busy(on){
   $('#progress').classList.toggle('on',on);$('#dot').classList.toggle('busy',on);
-  if(on&&!pollT){pollT=setInterval(async()=>{try{const r=await fetch('/api/status',{headers:{'X-RPP-Token':S.token}});const j=await r.json();const t=j.task||'working...';$('#stext').textContent=t;$('#otask').textContent=t}catch(e){}},350)}
-  if(!on&&pollT){clearInterval(pollT);pollT=null;$('#stext').textContent='ready';$('#otask').textContent=''}
+  if(on&&!pollT){pollT=setInterval(async()=>{try{const r=await fetch('/api/status',{headers:{'X-RPP-Token':S.token}});const j=await r.json();const t=j.task||j.job||'working...';$('#stext').textContent=t;$('#otask').textContent=t;const bb=$('#busybar');const secs=Math.round((j.busy_ms||0)/1000);if(S.pending>0&&(secs>=2||j.pending>1)){bb.textContent='Working on '+(j.task||j.job||'your request')+' ('+secs+' s)'+(j.pending>1?'  -  '+(j.pending-1)+' more waiting':'');bb.classList.add('on')}else bb.classList.remove('on')}catch(e){}},350)}
+  if(!on&&pollT){$('#busybar').classList.remove('on');clearInterval(pollT);pollT=null;$('#stext').textContent='ready';$('#otask').textContent=''}
 }
 async function api(path,body){
   S.pending++;busy(true);
   try{
-    const r=await fetch(path,{method:body?'POST':'GET',headers:Object.assign({'X-RPP-Token':S.token},body?{'Content-Type':'application/json'}:{}),body:body?JSON.stringify(body):undefined});
+    let r;try{r=await fetch(path,{method:body?'POST':'GET',headers:Object.assign({'X-RPP-Token':S.token},body?{'Content-Type':'application/json'}:{}),body:body?JSON.stringify(body):undefined})}catch(e){throw new Error(NETMSG)}
     let j;try{j=await r.json()}catch(e){j={error:'bad response from server'}}
     if(!r.ok||j.error)throw new Error(j.error||('HTTP '+r.status));
     return j;
@@ -477,7 +489,7 @@ function sideInfo(b,keep){
   if(S.layout==='desktop'){b.append(el('div','sec','Keys'));b.append(el('div','note mono','F5 pseudocode\nSpace graph / text\nG jump to address\n/ search\nAlt+Left/Right back/forward'))}
 }
 /* ---------- open file ---------- */
-async function refreshState(){try{S.state=await api('/api/state');$('#file').textContent=S.state.open?S.state.file:'no file';if(S.side==='info'||S.side==='patch')renderSide()}catch(e){fail(e)}}
+async function refreshState(strict){try{S.state=await api('/api/state');$('#file').textContent=S.state.open?S.state.file:'no file';if(S.side==='info'||S.side==='patch')renderSide()}catch(e){if(strict)throw e;fail(e)}}
 async function afterOpen(){
   S.cache={};S.fn=null;S.target=null;S.hist=[];S.hpos=-1;S.strDone=false;$('#strbox').innerHTML='';S.strQ=null;
   await refreshState();await loadFunctions(true);
@@ -526,13 +538,37 @@ addEventListener('keydown',e=>{
   else if(e.key==='g'){e.preventDefault();$('#q').focus();$('#q').select()}
   else if(e.key==='/'){e.preventDefault();$('#q').focus()}
 });
-/* ---------- init ---------- */
-(async()=>{
+/* ---------- start-up checklist: shows exactly where loading stops ---------- */
+const bootLog=[];
+function bootStep(text){const li=el('li','run','... '+text);$('#boot-steps').append(li);const t0=performance.now();return (ok,extra)=>{const ms=Math.round(performance.now()-t0);li.className=ok?'ok':'bad';li.textContent=(ok?'OK  ':'FAILED  ')+text+(extra?'  '+extra:'')+'  ('+ms+' ms)';bootLog.push(li.textContent)}}
+function bootFail(message){
+  $('#boot').classList.remove('hide');$('#boot-msg').textContent=message;bootLog.push('ERROR '+message);
+  $('#boot-retry').style.display='';$('#boot-copy').style.display='';
+}
+$('#boot-copy').onclick=async()=>{const info=['Reverse++ web UI diagnostics',location.origin,navigator.userAgent,innerWidth+'x'+innerHeight+' dpr '+devicePixelRatio,'layout '+S.layout].concat(bootLog).join('\n');try{await navigator.clipboard.writeText(info);toast('Copied')}catch(e){$('#boot-msg').textContent=info}};
+let booted=false;
+addEventListener('error',e=>{const m='JavaScript error: '+(e.message||e)+(e.lineno?' (line '+e.lineno+')':'');if(!booted)bootFail(m);else log(m,'e')});
+addEventListener('unhandledrejection',e=>{const m='Error: '+(e.reason&&e.reason.message||e.reason);if(!booted)bootFail(m);else log(m,'e')});
+async function boot(){
+  $('#boot-steps').innerHTML='';$('#boot-msg').textContent='';$('#boot-retry').style.display='none';$('#boot-copy').style.display='none';bootLog.length=0;
   detect();setView('code');setSide('xrefs');
+  let done=bootStep('Reaching the engine');
+  try{const r=await fetch('/api/ping',{cache:'no-store'});const j=await r.json();done(true,'v'+j.version+', up '+j.uptime_s+' s')}
+  catch(e){done(false);throw new Error(NETMSG)}
+  done=bootStep('Checking the access token');
+  try{await refreshState(true);done(true)}catch(e){done(false);throw new Error(String(e.message)+(S.token?'':'\nThere is no token in this page: open the full link that reversepp printed, including ?t=...'))}
+  if(S.state&&S.state.open){
+    done=bootStep('Loading '+S.state.functions.toLocaleString()+' functions from '+S.state.file);
+    await afterOpen();
+    if(S.state.functions>0&&S.items===0){done(false);throw new Error('The function list came back empty. See the Output panel for the error.')}
+    done(true);
+  }
+  booted=true;$('#boot').classList.add('hide');
+  if(!(S.state&&S.state.open))openDialog();
   log('Reverse++ web UI ready. Screen: '+S.layout+(S.touch?', touch':'')+', '+innerWidth+'x'+innerHeight,'d');
-  await refreshState();
-  if(S.state&&S.state.open){await afterOpen()}else openDialog();
-})();
+}
+$('#boot-retry').onclick=()=>boot().catch(e=>bootFail(String(e.message||e)));
+boot().catch(e=>bootFail(String(e.message||e)));
 window.__rpp=S;
 })();
 </script>

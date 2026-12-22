@@ -31,6 +31,10 @@ use rustyline::validate::Validator;
 use rustyline::{CompletionType, Config, Context, Editor, Helper};
 use serde_json::json;
 
+// The local web UI (`reversepp serve`).
+#[path = "reversepp_web/web.rs"]
+mod web;
+
 const STACK_SIZES: [usize; 4] = [256 << 20, 64 << 20, 16 << 20, 4 << 20];
 
 const HELP: &str = "\
@@ -51,6 +55,7 @@ ANALYSIS
   callees <fn|addr>           what a function calls (fast, one function)
   callers <fn|addr>           who calls a function (scans all functions the first time)
   strings [text] [--limit N]  strings in the binary
+  discover [--budget SECONDS] follow every call to find functions the metadata missed
   analyze <dir> [--limit N] [--budget SECONDS]   decompile many functions into <dir>/<name>.c
 
 PATCHING
@@ -66,9 +71,11 @@ PATCHING
 
 OTHER
   clear                       clear the screen
+  (web UI: start it from the shell prompt with  reversepp serve [file] [--port N])
   help, quit
 
 Options: -c \"cmd; cmd\"  -s script  --json  --deep  --time  --no-color  -q  -V  -h
+Web UI:  reversepp serve [file] [--port N] [--host H] [--no-open]
 An address is hex (0x1234 or 1234). A function can be a full name or any unique part of one.
 Patches stay in memory until `save`. Tab completes commands and function names.
 ";
@@ -91,6 +98,18 @@ const LILAC: Rgb = (196, 181, 253);
 static COLOR: AtomicBool = AtomicBool::new(false);
 /// Live status lines and spinners on standard error (a terminal, not `--json`).
 static FANCY: AtomicBool = AtomicBool::new(false);
+/// What the engine is doing right now, for the web UI's progress line.
+static STATUS: Mutex<String> = Mutex::new(String::new());
+
+fn set_status(text: &str) {
+    if let Ok(mut status) = STATUS.lock() {
+        *status = text.to_string();
+    }
+}
+
+fn current_status() -> String {
+    STATUS.lock().map(|status| status.clone()).unwrap_or_default()
+}
 
 fn paint(color: Rgb, text: &str) -> String {
     if COLOR.load(Ordering::Relaxed) {
@@ -215,6 +234,7 @@ struct Task {
 
 impl Task {
     fn start(label: &str) -> Task {
+        set_status(label);
         let stop = Arc::new(AtomicBool::new(false));
         let message = Arc::new(Mutex::new(String::new()));
         let started = Instant::now();
@@ -244,6 +264,7 @@ impl Task {
     }
 
     fn update(&self, text: &str) {
+        set_status(&format!("{} {text}", self.label));
         if let Ok(mut message) = self.message.lock() {
             *message = text.to_string();
         }
@@ -251,6 +272,7 @@ impl Task {
 
     fn halt(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        set_status("");
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
             eprint!("\r\x1b[K");
@@ -572,6 +594,8 @@ struct Session {
     functions: Vec<Func>,
     /// Bumped on every open so the line editor knows to refresh its completion list.
     generation: u64,
+    name_index: Option<HashMap<String, u64>>,
+    strings_cache: Option<Vec<(u64, String)>>,
     image: Option<PatchableImage>,
     callers: Option<HashMap<u64, Vec<u64>>>,
     arch: String,
@@ -587,6 +611,8 @@ impl Session {
             path: None,
             functions: Vec::new(),
             generation: 0,
+            name_index: None,
+            strings_cache: None,
             image: None,
             callers: None,
             arch: String::new(),
@@ -606,6 +632,8 @@ impl Session {
         self.functions.clear();
         self.image = None;
         self.callers = None;
+        self.name_index = None;
+        self.strings_cache = None;
         self.generation += 1;
     }
 
@@ -922,6 +950,13 @@ impl Session {
             |_| self.prog()?.function_calls(address).map_err(|err| format!("cannot analyse {address:#x}: {}", err.explain())),
             |calls| format!("{} call sites", calls.len()),
         )?;
+        let new = self.prog()?.discover_callees(address).unwrap_or_default();
+        if !new.is_empty() {
+            self.add_functions(&new);
+            if !self.json {
+                eprintln!("{}", paint(AMBER, &format!("; discovered {} function(s) the metadata did not list", new.len())));
+            }
+        }
         let mut seen = std::collections::BTreeSet::new();
         let mut rows = Vec::new();
         for (callee, site) in calls {
@@ -950,26 +985,53 @@ impl Session {
         Ok(())
     }
 
-    /// Builds the reverse call index once. Each function is lifted at most once, and the result
-    /// is cached inside the engine, so later calls and `callees` are instant.
-    fn ensure_callers(&mut self) -> Res<()> {
-        if self.callers.is_some() {
-            return Ok(());
+    /// Adds functions found after the initial discovery to the list.
+    fn add_functions(&mut self, addresses: &[u64]) {
+        if addresses.is_empty() {
+            return;
         }
-        let addresses: Vec<u64> = self.functions.iter().map(|f| f.address).collect();
-        let total = addresses.len();
-        let started = Instant::now();
-        let fancy = FANCY.load(Ordering::Relaxed);
-        let task = Task::start("Scanning every function for calls");
-        let mut index: HashMap<u64, Vec<u64>> = HashMap::new();
-        for (position, caller) in addresses.iter().copied().enumerate() {
-            if position % 250 == 0 {
-                task.update(&format!("{position}/{total}"));
-                if !fancy && position % 1000 == 0 && total > 2000 {
-                    eprintln!("; scanning calls {position}/{total} ({:.0}s)", started.elapsed().as_secs_f64());
+        let mut added = Vec::new();
+        if let Some(program) = self.program.as_ref() {
+            for &address in addresses {
+                if let Ok(Some(entry)) = program.find_function_at(address) {
+                    added.push(Func { name: entry.name, address: entry.address });
                 }
             }
-            if let Ok(calls) = self.prog()?.function_calls(caller) {
+        }
+        self.functions.extend(added);
+        self.functions.sort_by_key(|function| function.address);
+        self.functions.dedup_by_key(|function| function.address);
+        self.name_index = None;
+        self.generation += 1;
+    }
+
+    /// Lifts every function once to record who calls whom, and names every function that gets
+    /// called but that discovery did not know about (the queue grows as new ones are found).
+    /// Results are cached inside the engine, so later `callees` and `callers` are instant.
+    fn scan_calls(&mut self, budget: Option<Duration>) -> Res<(usize, usize, bool)> {
+        let mut queue: Vec<u64> = self.functions.iter().map(|f| f.address).collect();
+        let started = Instant::now();
+        let fancy = FANCY.load(Ordering::Relaxed);
+        let task = Task::start("Following calls to find more functions");
+        let mut index: HashMap<u64, Vec<u64>> = HashMap::new();
+        let mut created: Vec<u64> = Vec::new();
+        let mut position = 0usize;
+        let mut complete = true;
+        while position < queue.len() {
+            if budget.is_some_and(|budget| started.elapsed() >= budget) {
+                complete = false;
+                break;
+            }
+            if position % 250 == 0 {
+                task.update(&format!("{position}/{} (+{} new)", queue.len(), created.len()));
+                if !fancy && position % 1000 == 0 && queue.len() > 2000 {
+                    eprintln!("; scanning calls {position}/{} ({:.0}s)", queue.len(), started.elapsed().as_secs_f64());
+                }
+            }
+            let caller = queue[position];
+            position += 1;
+            let program = self.prog()?;
+            if let Ok(calls) = program.function_calls(caller) {
                 for (callee, _) in calls {
                     let list = index.entry(callee).or_default();
                     if list.last() != Some(&caller) {
@@ -977,9 +1039,40 @@ impl Session {
                     }
                 }
             }
+            if let Ok(new) = program.discover_callees(caller) {
+                for address in new {
+                    queue.push(address);
+                    created.push(address);
+                }
+            }
         }
-        task.finish(true, &format!("{total} functions"));
-        self.callers = Some(index);
+        task.finish(true, &format!("{position} scanned, {} new", created.len()));
+        self.add_functions(&created);
+        if complete {
+            self.callers = Some(index);
+        }
+        Ok((position, created.len(), complete))
+    }
+
+    fn ensure_callers(&mut self) -> Res<()> {
+        if self.callers.is_none() {
+            self.scan_calls(None)?;
+        }
+        Ok(())
+    }
+
+    fn cmd_discover(&mut self, args: &Args) -> Res<()> {
+        if self.program.is_none() {
+            return Err("no file open; use: open <file>".to_string());
+        }
+        let (scanned, new, complete) = self.scan_calls(args.budget.map(Duration::from_secs))?;
+        println!(
+            "{} functions scanned, {} {} found{}",
+            scanned,
+            paint(GREEN, &new.to_string()),
+            if new == 1 { "new function" } else { "new functions" },
+            if complete { "" } else { " (time budget reached; run again to continue)" }
+        );
         Ok(())
     }
 
@@ -1254,6 +1347,7 @@ impl Session {
                 )?;
                 self.open(&out, false)?;
             }
+            "discover" => self.cmd_discover(&args)?,
             "info" => self.cmd_info()?,
             "functions" | "fn" | "find" | "f" => self.cmd_functions(&args)?,
             "where" => self.cmd_where(Self::need_one(&args.words, "where <address>")?)?,
@@ -1283,10 +1377,10 @@ impl Session {
 
 // ---------------------------------------------------------------- line editor
 
-const COMMANDS: [&str; 30] = [
+const COMMANDS: [&str; 31] = [
     "open", "close", "info", "functions", "find", "where", "decompile", "disasm", "cfg", "callees", "callers",
     "strings", "analyze", "apk-libs", "apk-extract", "ret1", "ret0", "ret", "nop", "invert", "bytes", "patches",
-    "undo", "revert", "save", "clear", "help", "quit", "dec", "dis",
+    "undo", "revert", "save", "clear", "help", "quit", "dec", "dis", "discover",
 ];
 const TAKES_FUNCTION: [&str; 13] =
     ["decompile", "dec", "d", "disasm", "dis", "cfg", "callees", "callers", "xrefs", "ret1", "ret0", "ret", "find"];
@@ -1354,6 +1448,10 @@ fn real_main() -> ExitCode {
     let mut deep = false;
     let mut timing = false;
     let mut quiet = false;
+    let mut serve = false;
+    let mut port: u16 = 8765;
+    let mut host = "127.0.0.1".to_string();
+    let mut open_browser = true;
     let mut no_color = std::env::var_os("NO_COLOR").is_some();
     let mut iter = std::env::args().skip(1);
     while let Some(arg) = iter.next() {
@@ -1391,13 +1489,30 @@ fn real_main() -> ExitCode {
             "--deep" => deep = true,
             "--time" => timing = true,
             "--no-color" => no_color = true,
+            "--no-open" => open_browser = false,
+            "--port" => match iter.next().and_then(|value| value.parse().ok()) {
+                Some(value) => port = value,
+                None => {
+                    eprintln!("error: --port needs a number");
+                    return ExitCode::from(2);
+                }
+            },
+            "--host" => match iter.next() {
+                Some(value) => host = value,
+                None => {
+                    eprintln!("error: --host needs an address");
+                    return ExitCode::from(2);
+                }
+            },
             "-q" | "--quiet" => quiet = true,
             other if other.starts_with('-') => {
                 eprintln!("error: unknown option {other} (try --help)");
                 return ExitCode::from(2);
             }
             other => {
-                if file.is_none() {
+                if other == "serve" && !serve && file.is_none() {
+                    serve = true;
+                } else if file.is_none() {
                     file = Some(other.to_string());
                 } else {
                     eprintln!("error: only one file can be opened at a time");
@@ -1405,6 +1520,10 @@ fn real_main() -> ExitCode {
                 }
             }
         }
+    }
+
+    if serve {
+        return web::serve(web::ServeOptions { host, port, file, deep, open_browser });
     }
 
     let term_ok = std::env::var("TERM").map_or(true, |term| term != "dumb");

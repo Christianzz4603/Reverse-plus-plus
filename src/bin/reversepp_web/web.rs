@@ -7,11 +7,13 @@
 //! in a header, which also stops other web pages from calling it), and requests whose Host header
 //! is not the loopback address are refused (DNS rebinding).
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::process::{Command, ExitCode};
+use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc::{self, Sender};
 use std::time::Duration;
 
@@ -27,10 +29,22 @@ pub struct ServeOptions {
     pub file: Option<String>,
     pub deep: bool,
     pub open_browser: bool,
+    /// Termux only: keep Android from pausing the server while another app is in front.
+    pub wake_lock: bool,
+}
+
+/// Requests waiting for, or being handled by, the engine thread.
+static PENDING: AtomicUsize = AtomicUsize::new(0);
+/// What the engine thread is working on and since when.
+static CURRENT_JOB: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+static STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+thread_local! {
+    static LABEL: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
 type Job = Box<dyn FnOnce(&mut Session) -> Value + Send>;
-type Jobs = Sender<(Job, Sender<Value>)>;
+type Jobs = Sender<(Job, Sender<Value>, String)>;
 
 struct Request {
     method: String,
@@ -149,11 +163,16 @@ fn respond_json(stream: &mut TcpStream, value: &Value) {
 }
 
 fn call(jobs: &Jobs, job: impl FnOnce(&mut Session) -> Value + Send + 'static) -> Value {
+    let label = LABEL.with(|label| label.borrow().clone());
+    PENDING.fetch_add(1, Ordering::Relaxed);
     let (reply_tx, reply_rx) = mpsc::channel();
-    if jobs.send((Box::new(job), reply_tx)).is_err() {
-        return json!({"error": "the engine stopped"});
-    }
-    reply_rx.recv().unwrap_or_else(|_| json!({"error": "the engine stopped"}))
+    let value = if jobs.send((Box::new(job), reply_tx, label)).is_err() {
+        json!({"error": "the engine stopped"})
+    } else {
+        reply_rx.recv().unwrap_or_else(|_| json!({"error": "the engine stopped"}))
+    };
+    PENDING.fetch_sub(1, Ordering::Relaxed);
+    value
 }
 
 fn host_allowed(host_header: &str, bound_host: &str, loopback_only: bool) -> bool {
@@ -173,6 +192,13 @@ fn handle(mut stream: TcpStream, jobs: Jobs, token: String, bound_host: String, 
     let host = request.headers.get("host").cloned().unwrap_or_default();
     if !host_allowed(&host, &bound_host, loopback_only) {
         respond(&mut stream, "403 Forbidden", "text/plain", b"bad host");
+        return;
+    }
+    LABEL.with(|label| *label.borrow_mut() = request.path.trim_start_matches("/api/").to_string());
+    if request.path == "/api/ping" {
+        // Public and answered without the engine: lets the page tell "server unreachable" apart from "engine busy".
+        let uptime = STARTED.get().map_or(0, |started| started.elapsed().as_secs());
+        respond_json(&mut stream, &json!({"ok": true, "version": env!("CARGO_PKG_VERSION"), "uptime_s": uptime}));
         return;
     }
     if request.method == "GET" && (request.path == "/" || request.path == "/index.html") {
@@ -199,7 +225,14 @@ fn handle(mut stream: TcpStream, jobs: Jobs, token: String, bound_host: String, 
     let flag = |key: &str| body.get(key).and_then(Value::as_bool).unwrap_or(false);
 
     let value = match (request.method.as_str(), request.path.as_str()) {
-        ("GET", "/api/status") => json!({"task": current_status()}),
+        ("GET", "/api/status") => {
+            let (job, busy_ms) = CURRENT_JOB
+                .lock()
+                .ok()
+                .and_then(|current| current.as_ref().map(|(label, since)| (label.clone(), since.elapsed().as_millis() as u64)))
+                .unwrap_or_default();
+            json!({"task": current_status(), "job": job, "busy_ms": busy_ms, "pending": PENDING.load(Ordering::Relaxed)})
+        }
         ("GET", "/api/state") => call(&jobs, |s| s.w_state()),
         ("GET", "/api/files") => {
             let path = get("path");
@@ -274,6 +307,70 @@ fn open_in_browser(url: &str) {
     }
 }
 
+/// Starts the engine thread, opens `file` if given, calls `on_ready`, then serves forever.
+fn run_server(
+    listener: TcpListener,
+    token: String,
+    bind_host: String,
+    loopback_only: bool,
+    deep: bool,
+    file: Option<String>,
+    on_ready: impl FnOnce(Option<String>),
+) -> Result<(), String> {
+    let _ = STARTED.set(Instant::now());
+    let (job_tx, job_rx) = mpsc::channel::<(Job, Sender<Value>, String)>();
+    // The engine thread owns the session (and the open program) for the whole run. A huge stack can
+    // be refused on a small device, so smaller ones are tried in turn.
+    let shared = std::sync::Arc::new(Mutex::new(Some(job_rx)));
+    let mut started = false;
+    for stack in STACK_SIZES {
+        let inner = shared.clone();
+        let spawned = std::thread::Builder::new().name("reversepp-engine".to_string()).stack_size(stack).spawn(move || {
+            let Some(rx) = inner.lock().ok().and_then(|mut slot| slot.take()) else {
+                return;
+            };
+            let mut session = Session::new(true, deep);
+            while let Ok((job, reply, label)) = rx.recv() {
+                if let Ok(mut current) = CURRENT_JOB.lock() {
+                    *current = Some((label, Instant::now()));
+                }
+                let value = catch_unwind(AssertUnwindSafe(|| job(&mut session)))
+                    .unwrap_or_else(|_| json!({"error": "internal engine error while handling this request"}));
+                if let Ok(mut current) = CURRENT_JOB.lock() {
+                    *current = None;
+                }
+                let _ = reply.send(value);
+            }
+        });
+        if spawned.is_ok() {
+            started = true;
+            break;
+        }
+    }
+    if !started {
+        return Err("cannot start the engine thread (not enough memory for its stack)".to_string());
+    }
+
+    let mut open_error = None;
+    if let Some(path) = file {
+        LABEL.with(|label| *label.borrow_mut() = "open".to_string());
+        let reply = call(&job_tx, move |s| match s.run(&format!("open {path}")) {
+            Ok(_) => json!({"ok": true}),
+            Err(message) => json!({"error": message}),
+        });
+        open_error = reply.get("error").and_then(Value::as_str).map(str::to_string);
+    }
+    on_ready(open_error);
+    for stream in listener.incoming() {
+        let Ok(stream) = stream else { continue };
+        let jobs = job_tx.clone();
+        let token = token.clone();
+        let bound = bind_host.clone();
+        let _ = std::thread::Builder::new().stack_size(2 << 20).spawn(move || handle(stream, jobs, token, bound, loopback_only));
+    }
+    Ok(())
+}
+
 pub fn serve(options: ServeOptions) -> ExitCode {
     COLOR.store(false, Ordering::Relaxed);
     FANCY.store(false, Ordering::Relaxed);
@@ -294,54 +391,65 @@ pub fn serve(options: ServeOptions) -> ExitCode {
         eprintln!("error: cannot listen on {bind_host}:{} (is another copy running? try --port)", options.port);
         return ExitCode::from(1);
     };
-
-    let (job_tx, job_rx) = mpsc::channel::<(Job, Sender<Value>)>();
-    let deep = options.deep;
-    // The engine thread owns the session (and the open program) for the whole run.
-    let engine = std::thread::Builder::new().name("reversepp-engine".to_string()).stack_size(STACK_SIZES[0]).spawn(move || {
-        let mut session = Session::new(true, deep);
-        while let Ok((job, reply)) = job_rx.recv() {
-            let value = catch_unwind(AssertUnwindSafe(|| job(&mut session)))
-                .unwrap_or_else(|_| json!({"error": "internal engine error while handling this request"}));
-            let _ = reply.send(value);
-        }
-    });
-    if let Err(error) = engine {
-        eprintln!("error: cannot start the engine thread: {error}");
-        return ExitCode::from(1);
+    let in_termux = std::env::var("PREFIX").is_ok_and(|prefix| prefix.contains("termux"));
+    let mut wake_lock_on = false;
+    if in_termux && options.wake_lock {
+        // Without this Android can freeze Termux while the browser is in front, and the page just keeps loading.
+        wake_lock_on = Command::new("termux-wake-lock")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
     }
-
-    if let Some(path) = options.file.clone() {
-        let reply = call(&job_tx, move |s| match s.run(&format!("open {path}")) {
-            Ok(_) => json!({"ok": true}),
-            Err(message) => json!({"error": message}),
-        });
-        if let Some(message) = reply.get("error").and_then(Value::as_str) {
+    let url = format!("http://{}:{port}/?t={token}", if loopback_only { "127.0.0.1" } else { bind_host.as_str() });
+    let open_browser = options.open_browser;
+    let bound_for_message = bind_host.clone();
+    let result = run_server(listener, token, bind_host, loopback_only, options.deep, options.file.clone(), move |open_error| {
+        if let Some(message) = open_error {
             eprintln!("error: {message}");
         }
+        println!("Reverse++ web UI is running.");
+        println!();
+        println!("  {url}");
+        println!();
+        if loopback_only {
+            println!("Only this device can reach it. Press Ctrl+C to stop.");
+        } else {
+            println!("WARNING: listening on {bound_for_message}: anyone on your network with this link can read files and patch binaries.");
+        }
+        if wake_lock_on {
+            println!("Termux wake lock is on so Android does not pause the server while the browser is in front.");
+            println!("When you are done, run: termux-wake-unlock");
+        } else if in_termux {
+            println!("Tip: if the page stalls, Android may have paused Termux. Run termux-wake-lock, or use split-screen.");
+        }
+        if open_browser {
+            open_in_browser(&url);
+        }
+    });
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("error: {message}");
+            ExitCode::from(1)
+        }
     }
+}
 
-    let url = format!("http://{}:{port}/?t={token}", if loopback_only { "127.0.0.1" } else { bind_host.as_str() });
-    println!("Reverse++ web UI is running.");
-    println!();
-    println!("  {url}");
-    println!();
-    if loopback_only {
-        println!("Only this device can reach it. Press Ctrl+C to stop.");
-    } else {
-        println!("WARNING: listening on {bind_host}: anyone on your network with this link can read files and patch binaries.");
+/// Runs the server inside another program (the Android app): fixed port and token chosen by the
+/// host, nothing printed, `report` receives short status messages for the host's own log.
+pub fn serve_embedded(port: u16, token: String, report: impl Fn(&str)) {
+    COLOR.store(false, Ordering::Relaxed);
+    FANCY.store(false, Ordering::Relaxed);
+    match TcpListener::bind(("127.0.0.1", port)) {
+        Ok(listener) => {
+            report(&format!("web server listening on 127.0.0.1:{port}"));
+            if let Err(message) = run_server(listener, token, "127.0.0.1".to_string(), true, false, None, |_| {}) {
+                report(&format!("web server stopped: {message}"));
+            }
+        }
+        Err(error) => report(&format!("cannot listen on 127.0.0.1:{port}: {error}")),
     }
-    if options.open_browser {
-        open_in_browser(&url);
-    }
-    for stream in listener.incoming() {
-        let Ok(stream) = stream else { continue };
-        let jobs = job_tx.clone();
-        let token = token.clone();
-        let bound = bind_host.clone();
-        let _ = std::thread::Builder::new().stack_size(2 << 20).spawn(move || handle(stream, jobs, token, bound, loopback_only));
-    }
-    ExitCode::SUCCESS
 }
 
 // ---------------------------------------------------------------- API (runs on the engine thread)

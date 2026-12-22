@@ -33,7 +33,7 @@ use serde_json::json;
 
 // The local web UI (`reversepp serve`).
 #[path = "reversepp_web/web.rs"]
-mod web;
+pub mod web;
 
 const STACK_SIZES: [usize; 4] = [256 << 20, 64 << 20, 16 << 20, 4 << 20];
 
@@ -75,7 +75,7 @@ OTHER
   help, quit
 
 Options: -c \"cmd; cmd\"  -s script  --json  --deep  --time  --no-color  -q  -V  -h
-Web UI:  reversepp serve [file] [--port N] [--host H] [--no-open]
+Web UI:  reversepp serve [file] [--port N] [--host H] [--no-open] [--no-wake-lock]
 An address is hex (0x1234 or 1234). A function can be a full name or any unique part of one.
 Patches stay in memory until `save`. Tab completes commands and function names.
 ";
@@ -1452,6 +1452,7 @@ fn real_main() -> ExitCode {
     let mut port: u16 = 8765;
     let mut host = "127.0.0.1".to_string();
     let mut open_browser = true;
+    let mut wake_lock = true;
     let mut no_color = std::env::var_os("NO_COLOR").is_some();
     let mut iter = std::env::args().skip(1);
     while let Some(arg) = iter.next() {
@@ -1490,6 +1491,7 @@ fn real_main() -> ExitCode {
             "--time" => timing = true,
             "--no-color" => no_color = true,
             "--no-open" => open_browser = false,
+            "--no-wake-lock" => wake_lock = false,
             "--port" => match iter.next().and_then(|value| value.parse().ok()) {
                 Some(value) => port = value,
                 None => {
@@ -1523,7 +1525,7 @@ fn real_main() -> ExitCode {
     }
 
     if serve {
-        return web::serve(web::ServeOptions { host, port, file, deep, open_browser });
+        return web::serve(web::ServeOptions { host, port, file, deep, open_browser, wake_lock });
     }
 
     let term_ok = std::env::var("TERM").map_or(true, |term| term != "dumb");

@@ -11,6 +11,7 @@ on:
       - "src/**"
       - "Cargo.toml"
       - "ci/termux/**"
+      - "ci/web/**"
       - ".github/workflows/reversepp.yml"
   workflow_dispatch:
 
@@ -97,6 +98,8 @@ jobs:
           # A bare path typed into the shell opens it, and a relative name is found from another folder.
           printf '%s\ninfo\n' "$PWD/$BIN" | $BIN -q
           (cd target/release && ./reversepp reversepp -c "info")
+          # Follow calls to find functions the metadata did not list.
+          $BIN "$BIN" --time -c "discover --budget 30"
           # An unknown command must fail with a non-zero exit code in batch mode.
           if $BIN "$BIN" -c "nonsense" 2>/dev/null; then echo "bad command should fail" >&2; exit 1; fi
 
@@ -151,9 +154,42 @@ jobs:
           echo "first function: $ADDR"
           $BIN "$LIB" --time -c "decompile $ADDR; callees $ADDR; where $ADDR" | tail -25
 
+  web-ui:
+    name: Web UI (phone, tablet, desktop)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the pinned toolchain
+        run: rustup show
+      - name: Build reversepp
+        run: cargo build --release --bin reversepp --no-default-features --features termux
+      - name: Start the server on a real ELF and test it
+        shell: bash
+        run: |
+          BIN=target/release/reversepp
+          $BIN serve "$BIN" --port 8765 --no-open > server.log 2>&1 &
+          for i in $(seq 1 60); do grep -q "http://" server.log && break; sleep 1; done
+          cat server.log
+          TOKEN=$(grep -o 't=[0-9a-f]*' server.log | head -1 | cut -c3-)
+          test -n "$TOKEN"
+          # Security checks with curl: no token, wrong token, foreign Host header.
+          code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8765/api/state); echo "no token: $code"; test "$code" != "200"
+          code=$(curl -s -o /dev/null -w '%{http_code}' -H 'X-RPP-Token: wrong' http://127.0.0.1:8765/api/state); echo "wrong token: $code"; test "$code" != "200"
+          code=$(curl -s -o /dev/null -w '%{http_code}' -H "X-RPP-Token: $TOKEN" -H 'Host: evil.example' http://127.0.0.1:8765/api/state); echo "foreign host: $code"; test "$code" = "403"
+          code=$(curl -s -o /dev/null -w '%{http_code}' -H "X-RPP-Token: $TOKEN" http://127.0.0.1:8765/api/state); echo "valid: $code"; test "$code" = "200"
+          npm install --no-save puppeteer-core@23
+          node ci/web/test.mjs "$TOKEN"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: web-ui-screenshots
+          path: shots/*
+          if-no-files-found: ignore
+
   publish:
     name: Publish the Termux build
-    needs: [android-arm64, arm64-smoke]
+    needs: [android-arm64, arm64-smoke, web-ui]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4

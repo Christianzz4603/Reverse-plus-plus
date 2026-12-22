@@ -426,7 +426,7 @@ function strMenu(a,v){
 function renderSide(){
   const b=$('#sidebody');b.innerHTML='';
   if(S.side==='xrefs')sideXrefs(b);else if(S.side==='patch')sidePatch(b);else if(S.side==='notes')sideNotes(b);else sideInfo(b);
-  if(S.layout==='phone'){const t=el('div','tl');for(const [k,l] of [['xrefs','Xrefs'],['patch','Patch'],['notes','Notes'],['info','Info'],['out','Output']]){const x=el('button','btn'+(k===S.side?' pri':''),l);x.onclick=()=>{if(k==='out'){S.show='out';syncShow()}else setSide(k)};t.append(x)}b.prepend(t)}
+  if(S.layout==='phone'){const t=el('div','tl');for(const [k,l] of [['xrefs','Xrefs'],['patch','Patch'],['notes','Notes'],['info','Info'],['strings','Strings'],['hex','Hex'],['out','Output']]){const x=el('button','btn'+(k===S.side?' pri':''),l);x.onclick=()=>{if(k==='out'){S.show='out';syncShow()}else if(k==='strings'||k==='hex'){S.show='main';setView(k)}else setSide(k)};t.append(x)}b.prepend(t)}
 }
 function xlist(parent,title,rows){
   parent.append(el('div','sec',title+' ('+rows.length+')'));

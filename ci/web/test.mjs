@@ -73,7 +73,19 @@ async function exercise(name, viewport, expectLayout) {
   // Tap the visible left part of the row (the row itself can be wider than a phone screen).
   const point = await page.evaluate(() => { const r = document.querySelector('#asmbox .ins').getBoundingClientRect(); return { x: Math.max(r.left, 0) + 24, y: r.top + r.height / 2 }; });
   await page.mouse.click(point.x, point.y);
-  check(await visible(page, '#selbar'), name + ': tapping an instruction shows the patch bar');
+  let barShown = await visible(page, '#selbar');
+  if (!barShown) {
+    const diag = await page.evaluate((p) => {
+      const hit = document.elementFromPoint(p.x, p.y);
+      const bar = document.querySelector('#selbar');
+      const r = bar.getBoundingClientRect();
+      return { hit: hit && (hit.tagName + '.' + hit.className + '#' + hit.id), point: p, bar: bar.className, barRect: [r.x, r.y, r.width, r.height], barDisplay: getComputedStyle(bar).display, sel: window.__rpp.sel, view: window.__rpp.view, show: window.__rpp.show };
+    }, point);
+    console.log('diagnostic: ' + JSON.stringify(diag));
+    // Retry with a real touch tap, which is what a phone sends.
+    if (viewport.hasTouch) { await page.touchscreen.tap(point.x, point.y); barShown = await visible(page, '#selbar'); console.log('after touch tap: ' + barShown); }
+  }
+  check(barShown, name + ': tapping an instruction shows the patch bar');
 
   await goView('graph');
   await page.waitForFunction(() => document.querySelectorAll('#gview .blk').length > 0, { timeout: 60000 });
@@ -127,8 +139,9 @@ await desktop.click('#side-hdr-tabs .tab[data-s="patch"]');
 await desktop.waitForSelector('#paddr');
 const patchButton = await desktop.evaluateHandle(() => [...document.querySelectorAll('#sidebody .btn')].find((b) => b.textContent === 'Return true'));
 await patchButton.click();
-await desktop.waitForFunction(() => document.querySelector('#out').textContent.includes('now returns'), { timeout: 30000 });
-check(true, 'desktop: "Return true" patch applied from the UI');
+const patched = await desktop.waitForFunction(() => document.querySelector('#out').textContent.includes('now returns'), { timeout: 20000 }).then(() => true).catch(() => false);
+if (!patched) console.log('output log was:\n' + (await desktop.evaluate(() => document.querySelector('#out').textContent)).slice(-900));
+check(patched, 'desktop: "Return true" patch applied from the UI');
 await desktop.screenshot({ path: 'shots/desktop-patch.png' });
 
 // Information panel reports the detected screen.

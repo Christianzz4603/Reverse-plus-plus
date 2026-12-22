@@ -244,8 +244,8 @@ async function loadFunctions(reset){
 }
 $('#fnlist').addEventListener('scroll',e=>{const b=e.target;if(b.scrollTop+b.clientHeight>b.scrollHeight-400)loadFunctions(false)});
 $$('#pane-f .chip[data-kind]').forEach(c=>c.onclick=()=>{S.kind=c.dataset.kind;$$('#pane-f .chip[data-kind]').forEach(x=>x.classList.toggle('on',x===c));loadFunctions(true)});
-let qT;$('#q').addEventListener('input',e=>{clearTimeout(qT);qT=setTimeout(()=>{S.q=e.target.value.trim();if(S.layout==='phone'){S.show='funcs';syncShow()}loadFunctions(true)},220)});
-$('#q').addEventListener('keydown',async e=>{if(e.key!=='Enter')return;const v=e.target.value.trim();if(/^(0x)?[0-9a-fA-F]{4,}$/.test(v)){try{const j=await api('/api/where?addr='+enc(v));if(j.address)go(j.address,true)}catch(x){fail(x)}}});
+let qT;$('#q').addEventListener('input',e=>{clearTimeout(qT);qT=setTimeout(()=>{S.q=e.target.value.trim();if(/^0x[0-9a-fA-F]{4,}$/.test(S.q)){return}if(S.layout==='phone'){S.show='funcs';syncShow()}loadFunctions(true)},220)});
+$('#q').addEventListener('keydown',async e=>{if(e.key!=='Enter')return;clearTimeout(qT);const v=e.target.value.trim();if(/^(0x)?[0-9a-fA-F]{4,}$/.test(v)){try{const j=await api('/api/where?addr='+enc(v));if(j.address)go(j.address,true)}catch(x){fail(x)}}});
 /* ---------- navigation ---------- */
 async function go(target,push){
   if(push!==false){S.hist=S.hist.slice(0,S.hpos+1);S.hist.push(target);S.hpos=S.hist.length-1}

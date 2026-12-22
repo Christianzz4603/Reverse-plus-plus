@@ -500,7 +500,7 @@ async function afterOpen(){
 }
 async function browse(path,body){
   body.innerHTML='';
-  let j;try{j=await api('/api/files?path='+enc(path||''))}catch(e){body.append(el('div','note err',String(e.message)));return}
+  let j;try{j=await api('/api/files?path='+enc(path||''))}catch(e){body.append(el('div','note err',String(e.message)));if(window.Android&&Android.openFileAccessSettings&&!Android.hasFileAccess()){const g=el('button','btn pri','Grant file access');g.onclick=()=>Android.openFileAccessSettings();const tl=el('div','tl');tl.append(g);body.append(tl);body.append(el('div','hint','Android asks for "All files access" once. Turn it on for Reverse++, then come back and tap Up or Refresh.'))}return}
   const top=el('div','tl');for(const [l,p] of j.shortcuts){const b=el('button','btn',l);b.onclick=()=>browse(p,body);top.append(b)}
   const up=el('button','btn','Up');up.onclick=()=>browse(j.parent,body);top.prepend(up);body.append(top);
   body.append(el('div','hint mono',j.dir));
@@ -518,7 +518,7 @@ async function openPath(p){
   if(!p)return;
   try{
     const j=await api('/api/open',{path:p});
-    if(j.apk){const w=el('div');w.append(el('div','hint',j.libs.length+' native libraries in '+p+'. Game logic usually lives in these.'));const d=el('button','btn pri','Open Java/Kotlin code (DEX)');d.onclick=async()=>{closeSheet();await api('/api/open',{path:p,dex:true});afterOpen()};w.append(el('div','tl')).append(d);
+    if(j.apk){const w=el('div');w.append(el('div','hint',j.libs.length+' native libraries in '+p+'. Game logic usually lives in these.'));const d=el('button','btn pri','Open Java/Kotlin code (DEX)');d.onclick=async()=>{closeSheet();await api('/api/open',{path:p,dex:true});afterOpen()};const tl=el('div','tl');tl.append(d);w.append(tl);
       for(const [n,s] of j.libs){const r=el('div','row');r.style.setProperty('--bar','var(--green)');r.append(el('span','nm mono',n.replace(/^lib\//,'')),el('span','ad',fmtSize(s)));r.onclick=async()=>{closeSheet();try{await api('/api/apk_extract',{apk:p,entry:n});afterOpen()}catch(e){fail(e)}};w.append(r)}
       sheet('APK contents',w);return}
     closeSheet();await afterOpen();
@@ -566,9 +566,16 @@ async function boot(){
   booted=true;$('#boot').classList.add('hide');
   if(!(S.state&&S.state.open))openDialog();
   log('Reverse++ web UI ready. Screen: '+S.layout+(S.touch?', touch':'')+', '+innerWidth+'x'+innerHeight,'d');
+  console.log('RPP boot ok');
 }
 $('#boot-retry').onclick=()=>boot().catch(e=>bootFail(String(e.message||e)));
 boot().catch(e=>bootFail(String(e.message||e)));
+window.__rppBack=()=>{
+  if($('#sheetbg').classList.contains('on')){closeSheet();return true}
+  if(document.body.classList.contains('side')){document.body.classList.remove('side');return true}
+  if(S.layout==='phone'&&S.show!=='funcs'){S.show=S.show==='side'||S.show==='out'?'main':'funcs';syncShow();return true}
+  return false;
+};
 window.__rpp=S;
 })();
 </script>

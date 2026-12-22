@@ -121,20 +121,24 @@ const phone = await exercise('phone', { width: 390, height: 844, deviceScaleFact
 const tablet = await exercise('tablet', { width: 820, height: 1180, deviceScaleFactor: 2, isMobile: true, hasTouch: true }, 'tablet');
 const desktop = await exercise('desktop', { width: 1440, height: 900, deviceScaleFactor: 1, isMobile: false, hasTouch: false }, 'desktop');
 
-// The layout follows the window while the page is open.
-await desktop.setViewport({ width: 390, height: 844, deviceScaleFactor: 3, isMobile: true, hasTouch: true });
+// The layout follows the window while the page is open. Only the size changes (changing isMobile or
+// hasTouch would make Chrome reload the page), and a marker proves the page was never reloaded.
+await desktop.evaluate(() => { window.__marker = 'same page'; });
+await desktop.setViewport({ width: 390, height: 844, deviceScaleFactor: 1, isMobile: false, hasTouch: false });
 await desktop.waitForFunction(() => document.body.dataset.layout === 'phone', { timeout: 5000 }).catch(() => {});
 check((await layout(desktop)) === 'phone', 'desktop window resized to phone size switches to the phone layout');
 await desktop.setViewport({ width: 1300, height: 800, deviceScaleFactor: 1, isMobile: false, hasTouch: false });
 await desktop.waitForFunction(() => document.body.dataset.layout === 'desktop', { timeout: 5000 }).catch(() => {});
 check((await layout(desktop)) === 'desktop', 'and back to the desktop layout');
-await desktop.setViewport({ width: 844, height: 390, deviceScaleFactor: 3, isMobile: true, hasTouch: true });
+await desktop.setViewport({ width: 844, height: 390, deviceScaleFactor: 1, isMobile: false, hasTouch: false });
 await desktop.waitForFunction(() => document.body.dataset.layout === 'tablet', { timeout: 5000 }).catch(() => {});
-check((await layout(desktop)) === 'tablet', 'a phone turned to landscape uses the roomier tablet layout');
+check((await layout(desktop)) === 'tablet', 'a wide-but-short window (a phone turned sideways) uses the roomier tablet layout');
 
 // Patching from the UI (the test binary is an ELF, so it is patchable).
 await desktop.setViewport({ width: 1440, height: 900, deviceScaleFactor: 1, isMobile: false, hasTouch: false });
 await desktop.waitForFunction(() => document.body.dataset.layout === 'desktop', { timeout: 5000 });
+check((await desktop.evaluate(() => window.__marker)) === 'same page', 'the layout changed live, without reloading the page');
+check(!!(await desktop.evaluate(() => window.__rpp.fn)), 'the open function survived all the resizing');
 await desktop.click('#side-hdr-tabs .tab[data-s="patch"]');
 await desktop.waitForSelector('#paddr');
 const patchCalls = [];

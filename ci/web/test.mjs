@@ -39,6 +39,9 @@ async function open(name, viewport) {
   await page.setViewport(viewport);
   await page.goto(base + '?t=' + token, { waitUntil: 'networkidle0' });
   await page.waitForSelector('#fnlist .row', { timeout: 60000 });
+  await page.waitForSelector('#boot.hide', { timeout: 60000 });
+  const steps = await page.evaluate(() => [...document.querySelectorAll('#boot-steps li')].map((li) => li.className));
+  check(steps.length >= 3 && steps.every((c) => c === 'ok'), name + ': start-up checklist passed (' + steps.length + ' steps)');
   return page;
 }
 const layout = (page) => page.evaluate(() => document.body.dataset.layout);

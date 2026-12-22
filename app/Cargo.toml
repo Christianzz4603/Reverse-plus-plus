@@ -1,13 +1,13 @@
 [package]
 name = "reverse-pp-app"
-description = "Reverse++ native cross-platform app (pure Rust, egui): Linux, Windows, macOS, Android"
+description = "Reverse++ app: the engine plus its web UI. Android hosts the UI in a WebView; desktops open it in the browser."
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 license = "Apache-2.0"
 publish = false
 
-# Standalone workspace: building the engine does not build the GUI and vice versa.
+# Standalone workspace: building the engine does not build the app and vice versa.
 [workspace]
 
 [lib]
@@ -20,19 +20,18 @@ name = "reverse-pp-app"
 path = "src/main.rs"
 
 [dependencies]
-# Lists and extracts the native libraries inside an APK.
+# These are what the shared command-line / web-server source (src/bin/reversepp.rs) needs.
 zip = { version = "4", default-features = false, features = ["deflate"] }
+serde_json = "1"
+rustyline = { version = "14", default-features = false, features = ["with-file-history"] }
 
-# Desktop: no `lumina` (HTTP/TLS client), which keeps the dependency tree pure Rust.
 [target.'cfg(not(target_os = "android"))'.dependencies]
 ghidra-decompiler = { path = "..", default-features = false, features = ["demangle", "all-processors"] }
-eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
 
-# Android: the engine's smaller `mobile` processor set (AArch64, ARM, x86) and the native activity.
+# Android: AArch64, ARM, x86 and Dalvik (so APKs open too).
 [target.'cfg(target_os = "android")'.dependencies]
-ghidra-decompiler = { path = "..", default-features = false, features = ["mobile"] }
-eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "android-native-activity"] }
-winit = { version = "0.30", default-features = false, features = ["android-native-activity"] }
+ghidra-decompiler = { path = "..", default-features = false, features = ["termux"] }
+android-activity = { version = "0.6", features = ["native-activity"] }
 android_logger = "0.14"
 log = "0.4"
 

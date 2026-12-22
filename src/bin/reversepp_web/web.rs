@@ -58,7 +58,7 @@ fn percent_decode(text: &str) -> String {
     while index < bytes.len() {
         match bytes[index] {
             b'+' => out.push(b' '),
-            b'%' if index + 2 < bytes.len() + 0 && index + 2 <= bytes.len() - 1 + 0 => {
+            b'%' if index + 2 < bytes.len() => {
                 let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok());
                 match hex {
                     Some(value) => {
@@ -297,17 +297,6 @@ pub fn serve(options: ServeOptions) -> ExitCode {
 
     let (job_tx, job_rx) = mpsc::channel::<(Job, Sender<Value>)>();
     let deep = options.deep;
-    let spawned = {
-        let mut result = None;
-        for stack in STACK_SIZES {
-            let rx = std::sync::Arc::new(Mutex::new(Some(job_rx)));
-            let _ = &rx;
-            result = Some(stack);
-            break;
-        }
-        result
-    };
-    let _ = spawned;
     // The engine thread owns the session (and the open program) for the whole run.
     let engine = std::thread::Builder::new().name("reversepp-engine".to_string()).stack_size(STACK_SIZES[0]).spawn(move || {
         let mut session = Session::new(true, deep);

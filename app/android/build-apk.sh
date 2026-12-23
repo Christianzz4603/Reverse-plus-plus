@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Packages the native library into an installable, debug-signed APK. No Gradle, no Java code:
-# the activity is Android's built-in NativeActivity, which loads libreverse_pp_app.so.
+# Packages the native library into an installable, debug-signed APK. No Gradle: the one Java file
+# (MainActivity, a NativeActivity subclass that hosts the web UI in a WebView) is compiled with javac and
+# converted with d8. NativeActivity loads libreverse_pp_app.so.
 #
-# Needs: the Android SDK (build-tools + a platform), keytool (any JDK), zip.
+# Needs: the Android SDK (build-tools + a platform), a JDK (javac, keytool), zip.
 # Usage: app/android/build-apk.sh <path to jniLibs> <output.apk>
 set -euo pipefail
 
@@ -25,6 +26,12 @@ trap 'rm -rf "$WORK"' EXIT
     --manifest "$HERE/AndroidManifest.xml" \
     --min-sdk-version 26 --target-sdk-version "$API" \
     --version-code 1 --version-name 0.1.0 || { echo "aapt2 failed with $?"; exit 1; }
+
+# Java -> classes -> classes.dex
+mkdir -p "$WORK/classes" "$WORK/dex"
+javac --release 8 -Xlint:-options -classpath "$PLATFORM/android.jar" -d "$WORK/classes" $(find "$HERE/java" -name '*.java')
+"$BT/d8" --min-api 26 --lib "$PLATFORM/android.jar" --output "$WORK/dex" $(find "$WORK/classes" -name '*.class')
+( cd "$WORK/dex" && zip -q "$WORK/base.apk" classes.dex )
 
 ( cd "$JNI/.." && rm -rf "$WORK/stage" && mkdir -p "$WORK/stage" && cp -r "$JNI" "$WORK/stage/lib" )
 ( cd "$WORK/stage" && zip -r -q "$WORK/base.apk" lib )

@@ -10,8 +10,10 @@ use crate::oplist::LinkedNode;
 use crate::space::SpaceRef;
 
 const MAX_DISCOVERED_FUNCTIONS: usize = 2_000_000;
-const MAX_ARM64_PROLOGUE_CANDIDATES: usize = 50_000;
-const MAX_ARM64_SCAN_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_ARM64_PROLOGUE_CANDIDATES: usize = 2_000_000;
+// Large game libraries (libil2cpp.so, libUE4.so) run to hundreds of MB; the scan is chunked, so
+// this only needs to stop a pathological input.
+const MAX_ARM64_SCAN_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// With at least this many function starts from container metadata (`.eh_frame`, `.pdata`, ...)
 /// the list is treated as complete and stray constants are not promoted to functions. Without
 /// such metadata, constants that land in code remain candidate function starts.
@@ -38,6 +40,7 @@ impl Program {
             let end = Address::from_parts(space, highest);
             if function.follow_flow(&start, &end, architecture).is_err() {
                 architecture.clear_analysis(function);
+                function.release_buffers(architecture);
                 return Ok(None);
             }
             let entry = function.get_address().get_offset();
@@ -71,11 +74,14 @@ impl Program {
                 }
             }
             architecture.clear_analysis(function);
+            function.release_buffers(architecture);
             Ok(Some(facts))
         })
     }
 
-    pub fn discover_functions(&mut self) -> Result<()> {
+    /// Every function start we can name without lifting any code: the entry point, known
+    /// symbols, AArch64 prologue patterns and container metadata (`.eh_frame`, `.pdata`, ...).
+    fn discovery_seeds(&mut self) -> Result<Vec<u64>> {
         let mut seeds = Vec::new();
         if let Some(entry) = self.entry.take() {
             seeds.push(entry);
@@ -97,7 +103,81 @@ impl Program {
         seeds.sort_unstable();
         seeds.dedup();
         seeds.truncate(MAX_DISCOVERED_FUNCTIONS);
+        Ok(seeds)
+    }
+
+    /// Deep discovery: lifts every function to follow its calls and constants, so it also finds
+    /// functions that no metadata mentions. Cost is roughly 17 ms per function, which is minutes
+    /// for a game-sized library.
+    pub fn discover_functions(&mut self) -> Result<()> {
+        let seeds = self.discovery_seeds()?;
         super::panic_guard(|| self.discover_from(seeds))
+    }
+
+    /// Fast discovery: names every seed as a function and lifts nothing. Call sites and string
+    /// references are computed later, per function, when something asks for them (see
+    /// [`Program::function_calls`]); `call_graph` and the string scan already fall back to
+    /// lifting the functions that discovery did not cache.
+    pub fn discover_functions_fast(&mut self) -> Result<()> {
+        let seeds = self.discovery_seeds()?;
+        super::panic_guard(|| {
+            for address in seeds {
+                if self.is_code_address(address) {
+                    // One bad seed must not hide the rest.
+                    let _ = self.discovered_function(address);
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Uses fast discovery when the container lists function starts (the list is then treated as
+    /// complete, the same rule deep discovery uses to skip stray constants) and deep discovery
+    /// otherwise. Returns `true` when the fast path was taken.
+    pub fn discover_functions_auto(&mut self) -> Result<bool> {
+        if self.start_hints.len() >= MIN_STRUCTURED_HINTS {
+            self.discover_functions_fast()?;
+            Ok(true)
+        } else {
+            self.discover_functions()?;
+            Ok(false)
+        }
+    }
+
+    /// Names the callees of one function that are not functions yet. This is how functions that the
+    /// container metadata does not list get found: whatever a known function calls is a function.
+    /// Returns the addresses of the functions it created.
+    pub fn discover_callees(&mut self, address: u64) -> Result<Vec<u64>> {
+        let calls = self.function_calls(address)?;
+        let mut seen = std::collections::BTreeSet::new();
+        let mut created = Vec::new();
+        for (callee, _) in calls {
+            if !seen.insert(callee) || !self.is_code_address(callee) {
+                continue;
+            }
+            if matches!(self.find_function_at(callee), Ok(Some(_))) {
+                continue;
+            }
+            if self.discovered_function(callee).is_ok() {
+                created.push(callee);
+            }
+        }
+        Ok(created)
+    }
+
+    /// `(callee, call site)` pairs of one function. Lifts only that function, once; the result is
+    /// cached so the call graph reuses it.
+    pub fn function_calls(&mut self, address: u64) -> Result<Vec<(u64, u64)>> {
+        if let Some(calls) = self.call_cache.get(&address) {
+            return Ok(calls.clone());
+        }
+        let sym = self.discovered_function(address)?;
+        let calls = match self.flow_facts(sym)? {
+            Some(mut facts) => std::mem::take(&mut facts.calls),
+            None => Vec::new(),
+        };
+        self.call_cache.insert(address, calls.clone());
+        Ok(calls)
     }
 
     fn arm64_prologue_seeds(&self) -> Result<Vec<u64>> {
@@ -211,6 +291,13 @@ impl Program {
                 continue;
             };
             self.call_cache.insert(address, std::mem::take(&mut facts.calls));
+            let string_constants: Vec<u64> = facts
+                .constants
+                .iter()
+                .copied()
+                .filter(|constant| self.string_sections.iter().any(|section| section.contains(constant)))
+                .collect();
+            self.string_cache.insert(address, string_constants);
             pending.extend(facts.call_targets);
             if trust_constants {
                 pending.extend(
@@ -224,7 +311,7 @@ impl Program {
         Ok(())
     }
 
-    fn discovered_function(&mut self, address: u64) -> Result<SymbolId> {
+    pub(super) fn discovered_function(&mut self, address: u64) -> Result<SymbolId> {
         let code_address = self.code_address(address)?;
         let scope = self.global_scope()?;
         if let Some(sym) = self.symbol_table()?.scope_query_function(scope, &code_address) {

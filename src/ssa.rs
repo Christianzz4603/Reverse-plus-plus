@@ -279,6 +279,7 @@ mod tests {
             start: s,
             end: s + 4,
             instructions: vec![ins(as_[0])],
+            instruction_count: 1,
         }
     }
     fn e(a: u64, z: u64) -> FlowEdge {

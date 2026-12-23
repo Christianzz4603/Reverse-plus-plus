@@ -1,12 +1,16 @@
 name: App
 
-# Builds the native Reverse++ app (pure Rust, egui) for Linux, Windows and Android.
+# Builds the Reverse++ app for Linux, Windows and Android. The app hosts the web UI: a WebView on
+# Android, the default browser on desktop.
 on:
   pull_request:
     paths:
       - "app/**"
       - ".github/workflows/app.yml"
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 env:
   CARGO_TERM_COLOR: always
@@ -62,7 +66,8 @@ jobs:
           APK=app/dist/reverse-pp-debug.apk
           "$SDK/build-tools/34.0.0/aapt2" dump badging "$APK" | grep -E "^(package|sdkVersion|targetSdkVersion|native-code|launchable-activity|uses-permission)"
           "$SDK/build-tools/34.0.0/aapt2" dump badging "$APK" | grep -q "native-code: 'arm64-v8a'"
-          "$SDK/build-tools/34.0.0/aapt2" dump badging "$APK" | grep -q "launchable-activity: name='android.app.NativeActivity'"
+          "$SDK/build-tools/34.0.0/aapt2" dump badging "$APK" | grep -q "launchable-activity: name='org.reversepp.app.MainActivity'"
+          unzip -l "$APK" | grep -q classes.dex
           NM="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
           "$NM" -D --defined-only app/jniLibs/arm64-v8a/libreverse_pp_app.so > syms.txt
           grep -E "ANativeActivity_onCreate" syms.txt
@@ -88,6 +93,16 @@ jobs:
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
           disable-animations: true
           script: bash app/android/smoke.sh app/dist/reverse-pp-x86_64-test.apk
+      - name: Publish the APK to a public release
+        if: success() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete app-latest --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag || true
+          gh release create app-latest app/dist/reverse-pp-debug.apk --repo "$GITHUB_REPOSITORY" \
+            --target "${{ github.event.pull_request.head.sha }}" --prerelease \
+            --title "Reverse++ Android app (debug-signed), build ${{ github.event.pull_request.head.sha }}" \
+            --notes "The Reverse++ app: the web UI in a WebView with the engine inside. Install the APK, then grant All files access from the file picker."
       - name: Upload the emulator log and screenshot
         if: always()
         uses: actions/upload-artifact@v4

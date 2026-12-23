@@ -28,6 +28,9 @@ pub struct BasicBlock {
     pub start: u64,
     pub end: u64,
     pub instructions: Vec<Instruction>,
+    /// Number of instructions in the block. Equals `instructions.len()` unless the graph came
+    /// from [`BinaryIntelligence::analyze_all_lean`], which drops the instructions themselves.
+    pub instruction_count: usize,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FlowKind {
@@ -120,6 +123,15 @@ impl<'a> BinaryIntelligence<'a> {
         Self { program }
     }
     pub fn analyze_all(&mut self) -> Result<IntelligenceReport> {
+        self.analyze_every(false)
+    }
+    /// Like [`analyze_all`](Self::analyze_all), but control-flow blocks keep only their
+    /// instruction count. Holding every instruction (bytes, mnemonic and operand strings) of every
+    /// function is what made whole-library analysis balloon to several GB on a 12 MB library.
+    pub fn analyze_all_lean(&mut self) -> Result<IntelligenceReport> {
+        self.analyze_every(true)
+    }
+    fn analyze_every(&mut self, lean: bool) -> Result<IntelligenceReport> {
         let fs = self.program.functions()?;
         let calls = self.program.call_graph()?;
         // Index edges once instead of rescanning the complete graph per function.
@@ -133,7 +145,7 @@ impl<'a> BinaryIntelligence<'a> {
         };
         for f in fs {
             let function_calls = calls_by_function.get(&f.address).map(Vec::as_slice).unwrap_or(&[]);
-            if let Err(error) = self.one(&f, function_calls, &mut r) {
+            if let Err(error) = self.one(&f, function_calls, &mut r, lean) {
                 r.failures.push(FunctionAnalysisFailure {
                     address: f.address,
                     name: f.name.clone(),
@@ -154,7 +166,7 @@ impl<'a> BinaryIntelligence<'a> {
             call_edges: c.clone(),
             ..Default::default()
         };
-        self.one(&f, &function_calls, &mut r)?;
+        self.one(&f, &function_calls, &mut r, false)?;
         Ok(r)
     }
     /// The control-flow graph of one function, without analysing the rest of the program.
@@ -162,6 +174,11 @@ impl<'a> BinaryIntelligence<'a> {
         let size = self.program.function_size(a)?;
         let report = self.program.disassemble_range_recovering(a, size)?;
         Ok(cfg(a, report.instructions))
+    }
+    /// The control-flow graph of instructions that were already disassembled, so a caller that
+    /// also needs a listing does not disassemble the same function twice.
+    pub fn cfg_from_instructions(address: u64, instructions: Vec<Instruction>) -> ControlFlowGraph {
+        cfg(address, instructions)
     }
     pub fn references_to(&mut self, a: u64) -> Result<Vec<CrossReference>> {
         Ok(self
@@ -201,7 +218,7 @@ impl<'a> BinaryIntelligence<'a> {
         v.truncate(n);
         Ok(v)
     }
-    fn one(&mut self, f: &FunctionEntry, c: &[&CallEdge], r: &mut IntelligenceReport) -> Result<()> {
+    fn one(&mut self, f: &FunctionEntry, c: &[&CallEdge], r: &mut IntelligenceReport, lean: bool) -> Result<()> {
         let n = self.program.function_size(f.address)?;
         if n == 0 {
             return Ok(());
@@ -212,7 +229,13 @@ impl<'a> BinaryIntelligence<'a> {
         r.prototypes.push(FunctionPrototype{address:f.address,name:f.name.clone(),return_size_evidence:Vec::new(),parameter_registers:Vec::new(),confidence:Confidence::Heuristic,notes:vec![format!("Observed storage widths: {:?}. Return type, calling convention, and parameter recovery are not implemented; no prototype is asserted.",d.type_evidence.iter().map(|x|x.storage_size).collect::<Vec<_>>())]});
         r.data_flow.push(d);
         r.fingerprints.push(fp(f, &ins, &pc));
-        r.control_flow_graphs.push(cfg(f.address, ins));
+        let mut graph = cfg(f.address, ins);
+        if lean {
+            for block in &mut graph.blocks {
+                block.instructions = Vec::new();
+            }
+        }
+        r.control_flow_graphs.push(graph);
         for e in c.iter().filter(|e| e.caller == f.address) {
             r.cross_references.push(CrossReference {
                 from: e.call_site,
@@ -473,6 +496,7 @@ fn mk(v: Vec<Instruction>) -> BasicBlock {
     BasicBlock {
         start: s,
         end: e,
+        instruction_count: v.len(),
         instructions: v,
     }
 }

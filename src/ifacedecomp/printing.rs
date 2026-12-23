@@ -159,10 +159,8 @@ pub fn ifc_decompile(args: &mut IStream, status: &mut IfaceStatus) -> IfaceResul
     let mut requested_name = String::new();
     args.ws();
     args.read_word_into(&mut requested_name);
-    if requested_name.is_empty() {
-        return Err(IfaceError::Parse("Usage: decompile <function>".to_string()));
-    }
 
+    // With no argument, decompile the function selected earlier (`load function`), as Ghidra does.
     if !requested_name.is_empty() {
         let dcp = decomp_data(status);
         let glb = conf_mut(dcp, "No image loaded")?;
@@ -726,9 +724,18 @@ pub fn ifc_analyze_all(args: &mut IStream, status: &mut IfaceStatus) -> IfaceRes
         &optr,
         "Discovering functions from entry point, symbols, and reachable code...\n",
     );
+    if std::env::var_os("REVERSEPP_MEM_PROBE").is_some() {
+        for (label, bytes) in program.probe_function_footprint() {
+            eprintln!("[probe] {label}: {bytes}");
+        }
+        if std::env::var("REVERSEPP_MEM_PROBE").is_ok_and(|mode| mode == "only") {
+            return Ok(());
+        }
+    }
     stage_log("discover functions");
+    // Fast discovery when the container lists function starts, deep discovery otherwise.
     program
-        .discover_functions()
+        .discover_functions_auto()
         .map_err(|err| IfaceError::Execution(format!("Function discovery failed: {}", err.explain())))?;
     stage_log("list functions");
     let functions = program
@@ -780,7 +787,7 @@ pub fn ifc_analyze_all(args: &mut IStream, status: &mut IfaceStatus) -> IfaceRes
         .map_err(|err| IfaceError::Execution(err.to_string()))?;
     stage_log("intelligence analysis");
     let intelligence = BinaryIntelligence::new(&mut program)
-        .analyze_all()
+        .analyze_all_lean()
         .map_err(|err| IfaceError::Execution(format!("Intelligence analysis failed: {}", err.explain())))?;
 
     let xrefs_path = directory.join(format!("{binary_name}.xrefs.csv"));
@@ -841,7 +848,7 @@ pub fn ifc_analyze_all(args: &mut IStream, status: &mut IfaceStatus) -> IfaceRes
                     graph.function,
                     block.start,
                     block.end,
-                    block.instructions.len()
+                    block.instruction_count
                 )
                 .map_err(|err| IfaceError::Execution(err.to_string()))?;
             } else {
@@ -852,7 +859,7 @@ pub fn ifc_analyze_all(args: &mut IStream, status: &mut IfaceStatus) -> IfaceRes
                         graph.function,
                         block.start,
                         block.end,
-                        block.instructions.len(),
+                        block.instruction_count,
                         edge.from,
                         edge.to.map(|value| format!("{value:#x}")).unwrap_or_default(),
                         edge.kind,

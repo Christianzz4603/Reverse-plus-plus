@@ -1,0 +1,211 @@
+name: reversepp CLI
+
+# Builds the headless `reversepp` command line.
+#  - Termux (aarch64-linux-android) binary, published to the rolling `reversepp-latest` release
+#  - native arm64 Linux smoke test: opens a real aarch64 ELF, decompiles, patches
+#  - discovery benchmark on the Scale library, with recall against ground truth
+on:
+  push:
+    branches: ["feat/modern-ui-perf"]
+    paths:
+      - "src/**"
+      - "Cargo.toml"
+      - "ci/termux/**"
+      - "ci/web/**"
+      - ".github/workflows/reversepp.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: reversepp-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  NDK_VERSION: "27.2.12479018"
+
+jobs:
+  android-arm64:
+    name: Termux arm64 binary
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+      - name: Install Android NDK
+        run: sdkmanager "ndk;${NDK_VERSION}"
+      - name: Install the pinned toolchain and Android target
+        run: |
+          rustup show
+          rustup target add aarch64-linux-android
+      - name: Build reversepp
+        shell: bash
+        run: |
+          TOOLCHAIN="$ANDROID_HOME/ndk/${NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android24-clang"
+          export CC_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android24-clang"
+          export AR_aarch64_linux_android="$TOOLCHAIN/llvm-ar"
+          cargo build --release --bin reversepp --target aarch64-linux-android --no-default-features --features termux
+          mkdir -p dist
+          cp target/aarch64-linux-android/release/reversepp dist/reversepp-aarch64-linux-android
+          "$TOOLCHAIN/llvm-strip" dist/reversepp-aarch64-linux-android
+          # The full build carries every processor definition the engine has (39 families instead of 4).
+          cargo build --release --bin reversepp --target aarch64-linux-android --no-default-features --features "demangle,all-processors"
+          cp target/aarch64-linux-android/release/reversepp dist/reversepp-full-aarch64-linux-android
+          "$TOOLCHAIN/llvm-strip" dist/reversepp-full-aarch64-linux-android
+          cp ci/termux/install-termux.sh dist/install-termux.sh
+          (cd dist && sha256sum reversepp-aarch64-linux-android > reversepp-aarch64-linux-android.sha256 && sha256sum reversepp-full-aarch64-linux-android > reversepp-full-aarch64-linux-android.sha256)
+          ls -l dist
+          file dist/reversepp-aarch64-linux-android || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: reversepp-termux-arm64
+          path: dist/*
+          if-no-files-found: error
+
+  arm64-smoke:
+    name: Native arm64 smoke test
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the pinned toolchain
+        run: rustup show
+      - name: Build reversepp (same features as the Termux build)
+        run: cargo build --release --bin reversepp --no-default-features --features termux
+      - name: Smoke test on a real aarch64 ELF (reversepp itself)
+        shell: bash
+        run: |
+          BIN=target/release/reversepp
+          $BIN --version
+          # Open, list, strings, timings.
+          $BIN "$BIN" --time -c "info; functions --named --limit 5; strings --limit 3"
+          # Pick the first named function and exercise decompile, disasm, cfg and callees.
+          NAME=$($BIN "$BIN" --json -c "functions --named --limit 1" | python3 -c 'import json,sys; print(json.load(sys.stdin)["functions"][0]["name"])')
+          echo "function: $NAME"
+          $BIN "$BIN" --time -c "decompile $NAME; disasm $NAME 32; cfg $NAME; callees $NAME"
+          # Patch a function to return 1, save, and check that the file really changed.
+          $BIN "$BIN" -c "ret1 $NAME; patches; save /tmp/reversepp.patched"
+          test -s /tmp/reversepp.patched
+          if cmp -s "$BIN" /tmp/reversepp.patched; then echo "patched file is identical to the original" >&2; exit 1; fi
+          echo "patched file differs from the original: OK"
+          # Piped input and scripts.
+          printf 'info\nquit\n' | $BIN "$BIN" -q
+          printf 'info\nfunctions --limit 2\n' > /tmp/script.rpp
+          $BIN "$BIN" -s /tmp/script.rpp
+          # A bare path typed into the shell opens it, and a relative name is found from another folder.
+          printf '%s\ninfo\n' "$PWD/$BIN" | $BIN -q
+          (cd target/release && ./reversepp reversepp -c "info")
+          # Follow calls to find functions the metadata did not list.
+          $BIN "$BIN" --time -c "discover --budget 30"
+          # An unknown command must fail with a non-zero exit code in batch mode.
+          if $BIN "$BIN" -c "nonsense" 2>/dev/null; then echo "bad command should fail" >&2; exit 1; fi
+
+  discovery-bench:
+    name: Discovery benchmark (Scale library)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the pinned toolchain
+        run: rustup show
+      - name: Build reversepp
+        run: cargo build --release --bin reversepp --no-default-features --features termux
+      - name: Generate the 10 MB library
+        run: python3 ci/scale/gen_library.py 10 "$RUNNER_TEMP/lib"
+      - name: Open with fast discovery and score recall
+        shell: bash
+        run: |
+          BIN=target/release/reversepp
+          LIB="$RUNNER_TEMP/lib"
+          ls -l "$LIB"
+          /usr/bin/time -v -o "$RUNNER_TEMP/time.txt" \
+            $BIN "$LIB/libscale.stripped.so" --time --json -c "info; functions --limit 0" > "$RUNNER_TEMP/functions.json" 2> "$RUNNER_TEMP/stderr.txt" || true
+          cat "$RUNNER_TEMP/stderr.txt" | head -20
+          python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import json, os, re, subprocess
+          tmp = os.environ["RUNNER_TEMP"]
+          text = open(f"{tmp}/functions.json").read().strip().splitlines()
+          info = json.loads(text[0]); funcs = json.loads(text[1])["functions"]
+          found = {int(f["address"], 16) for f in funcs}
+          nm = subprocess.run(["nm", f"{tmp}/lib/libscale.so"], capture_output=True, text=True).stdout
+          truth = {int(l.split()[0], 16) for l in nm.splitlines() if len(l.split()) == 3 and l.split()[1] in "Tt"}
+          hit = len(truth & found)
+          t = open(f"{tmp}/time.txt").read()
+          rss = re.search(r"Maximum resident set size \(kbytes\): (\d+)", t)
+          wall = re.search(r"Elapsed \(wall clock\) time.*: (.+)", t)
+          print("### reversepp fast discovery on the 12 MB stripped library")
+          print()
+          print(f"- discovery: {info['discovery']}")
+          print(f"- functions found: {len(found)} (ground truth {len(truth)})")
+          print(f"- recall: {hit}/{len(truth)} = {100*hit/max(1,len(truth)):.2f}%")
+          print(f"- extra addresses (not in nm): {len(found - truth)}")
+          print(f"- total wall time for open+list: {wall.group(1) if wall else '?'}, peak RSS {int(rss.group(1))//1024 if rss else '?'} MB")
+          print("- baseline before this change (Scale workflow): deep discovery 1041 s, 1.60% recall at the 20 min cap")
+          PY
+      - name: Decompile and callees on the stripped library
+        shell: bash
+        run: |
+          BIN=target/release/reversepp
+          LIB="$RUNNER_TEMP/lib/libscale.stripped.so"
+          ADDR=$($BIN "$LIB" --json -c "functions --limit 1" | python3 -c 'import json,sys; print(json.load(sys.stdin)["functions"][0]["address"])')
+          echo "first function: $ADDR"
+          $BIN "$LIB" --time -c "decompile $ADDR; callees $ADDR; where $ADDR" | tail -25
+
+  web-ui:
+    name: Web UI (phone, tablet, desktop)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the pinned toolchain
+        run: rustup show
+      - name: Build reversepp
+        run: cargo build --release --bin reversepp --no-default-features --features termux
+      - name: Start the server on a real ELF and test it
+        shell: bash
+        run: |
+          BIN=target/release/reversepp
+          $BIN serve "$BIN" --port 8765 --no-open > server.log 2>&1 &
+          for i in $(seq 1 60); do grep -q "http://" server.log && break; sleep 1; done
+          cat server.log
+          TOKEN=$(grep -o 't=[0-9a-f]*' server.log | head -1 | cut -c3-)
+          test -n "$TOKEN"
+          # Security checks with curl: no token, wrong token, foreign Host header.
+          code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8765/api/state); echo "no token: $code"; test "$code" != "200"
+          code=$(curl -s -o /dev/null -w '%{http_code}' -H 'X-RPP-Token: wrong' http://127.0.0.1:8765/api/state); echo "wrong token: $code"; test "$code" != "200"
+          code=$(curl -s -o /dev/null -w '%{http_code}' -H "X-RPP-Token: $TOKEN" -H 'Host: evil.example' http://127.0.0.1:8765/api/state); echo "foreign host: $code"; test "$code" = "403"
+          code=$(curl -s -o /dev/null -w '%{http_code}' -H "X-RPP-Token: $TOKEN" http://127.0.0.1:8765/api/state); echo "valid: $code"; test "$code" = "200"
+          npm install --no-save puppeteer-core@23
+          node ci/web/test.mjs "$TOKEN"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: web-ui-screenshots
+          path: shots/*
+          if-no-files-found: ignore
+
+  publish:
+    name: Publish the Termux build
+    needs: [android-arm64, arm64-smoke, web-ui]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: reversepp-termux-arm64
+          path: dist
+      - name: Publish rolling release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -l dist
+          gh release delete reversepp-latest --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag || true
+          gh release create reversepp-latest dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
+            --title "reversepp for Termux (arm64), build ${GITHUB_SHA::7}" \
+            --notes "Headless Reverse++ for 64-bit ARM Android (Termux). Install: curl -fL https://github.com/$GITHUB_REPOSITORY/releases/download/reversepp-latest/install-termux.sh | sh"
